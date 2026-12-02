@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { verifyComposite } from "./composite/index.js";
 
-interface PackageJson {
+type PackageJson = {
   bin?: Record<string, string>;
   dependencies?: Record<string, string>;
   main?: string;
@@ -13,20 +13,20 @@ interface PackageJson {
   private?: boolean;
   types?: string;
   version: string;
-}
+};
 
-interface PackResult {
+type PackResult = {
   filename: string;
   files: Array<{ path: string }>;
   name: string;
   version: string;
-}
+};
 
-interface PublishedPackage {
+type PublishedPackage = {
   directory: string;
   manifest: PackageJson;
   tarball?: string;
-}
+};
 
 const repositoryRoot = resolve(dirname(import.meta.filename), "..");
 const packagesRoot = join(repositoryRoot, "packages");

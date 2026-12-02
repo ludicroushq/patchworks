@@ -1,20 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, open, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import { isErrnoException } from "../core/filesystem.js";
-import { createGitRunner, type CommandResult, type GitRunner } from "../core/git.js";
-import { readPatchworksConfig, replacePatchworksConfig, writePatchworksConfig } from "./config.js";
+import { createGitRunner } from "../core/git.js";
+import type { CommandResult, GitRunner } from "../core/git.js";
+import { readPatchworksConfig } from "./config.js";
 import { buildPullRequestBody, toCommitUrl, toCompareUrl } from "./github.js";
-import {
-  applyPatch,
-  preparePatchPaths,
-  type PatchApplicationResult,
-  type PatchRecovery,
-  type PreparedPatchPath,
-} from "./patch.js";
-import { attemptCleanup, rollbackPatch } from "./recovery.js";
+import { applyPatch, preparePatchPaths } from "./patch.js";
+import type { PatchApplicationResult } from "./patch.js";
+import { beginUpdateTransaction } from "./recovery.js";
 import {
   describeWorkingTree,
   isWorkingTreeDirty,
@@ -26,7 +20,6 @@ export type { CommandResult, GitRunner } from "../core/git.js";
 export type { PatchworksConfig } from "./config.js";
 export { buildPullRequestBody, parseGithubSlug, toCommitUrl, toCompareUrl } from "./github.js";
 
-const LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const PATCH_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
 
 function initialWorkspace(explicitWorkspace?: string): string {
@@ -51,58 +44,6 @@ async function repositoryRoot(
 
   const workspace = await realpath(result.stdout.trim());
   return { workspace, gitRunner: createGitRunner(workspace) };
-}
-
-async function acquireRunLock(
-  workspace: string,
-  gitRunner: GitRunner,
-): Promise<() => Promise<void>> {
-  const gitPath = await gitRunner(["rev-parse", "--git-path", "patchworks.lock"]);
-  const value = gitPath.stdout.trim();
-  const lockPath = path.isAbsolute(value) ? value : path.resolve(workspace, value);
-  const token = `${process.pid}:${randomUUID()}`;
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const handle = await open(lockPath, "wx", 0o600);
-      await handle.writeFile(
-        `${JSON.stringify({ token, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
-      );
-      await handle.close();
-
-      return async () => {
-        try {
-          const contents = await readFile(lockPath, "utf8");
-          const parsed: unknown = JSON.parse(contents);
-          if (parsed === null) {
-            throw new Error(`Expected a JSON object in the update lock at ${lockPath}, found null`);
-          }
-          if (typeof parsed === "object" && "token" in parsed && parsed.token === token) {
-            await unlink(lockPath);
-          }
-        } catch (error) {
-          if (!isErrnoException(error) || error.code !== "ENOENT") {
-            throw error;
-          }
-        }
-      };
-    } catch (error) {
-      if (!isErrnoException(error) || error.code !== "EEXIST") {
-        throw error;
-      }
-
-      const lockStat = await stat(lockPath);
-      if (Date.now() - lockStat.mtimeMs <= LOCK_MAX_AGE_MS || attempt > 0) {
-        throw new Error(
-          `Another Patchworks update appears to be running (${lockPath}). If it is not, remove this lock file and retry.`,
-          { cause: error },
-        );
-      }
-      await unlink(lockPath);
-    }
-  }
-
-  throw new Error("Unable to acquire the Patchworks update lock");
 }
 
 async function validateBranch(branch: string, gitRunner: GitRunner): Promise<void> {
@@ -272,7 +213,7 @@ async function planUpdate(
   workspace: string,
   gitRunner: GitRunner,
   allowRebase: boolean,
-  temporaryRefs: string[],
+  trackTemporaryRef: (reference: string) => void,
 ): Promise<UpdatePlan | { currentCommit: string }> {
   console.log(`Running Patchworks update from ${workspace}`);
   const configFile = await readPatchworksConfig(workspace);
@@ -295,7 +236,7 @@ async function planUpdate(
 
   const refSuffix = `${process.pid}-${randomUUID()}`;
   const templateRef = `refs/patchworks/template-${refSuffix}`;
-  temporaryRefs.push(templateRef);
+  trackTemporaryRef(templateRef);
   const fetchResult = await fetchRef(
     gitRunner,
     templateRepo,
@@ -313,7 +254,7 @@ async function planUpdate(
   let currentExists = await hasCommit(gitRunner, currentCommit);
   if (!currentExists && allowRebase) {
     const currentRef = `refs/patchworks/current-${refSuffix}`;
-    temporaryRefs.push(currentRef);
+    trackTemporaryRef(currentRef);
     const currentFetch = await fetchRef(gitRunner, templateRepo, currentCommit, currentRef);
     currentExists = currentFetch.code === 0;
   }
@@ -469,96 +410,27 @@ export async function runPatchworksUpdate(
     initialWorkspace(options.workspace),
     options.gitRunner,
   );
-  const releaseLock = await acquireRunLock(workspace, gitRunner);
-  const temporaryRefs: string[] = [];
-  let temporaryDirectory: string | undefined;
-  let preparedPaths: PreparedPatchPath[] = [];
-  const patchRecovery: PatchRecovery = { artifactFiles: [], artifactDirectories: [] };
-  let configToRestore: UpdatePlan["configFile"] | undefined;
-  const failures: string[] = [];
-
-  const cleanUp = async () => {
-    if (temporaryDirectory) {
-      const directory = temporaryDirectory;
-      await attemptCleanup(failures, "Remove temporary patch directory", () =>
-        rm(directory, { recursive: true, force: true }),
-      );
-    }
-    for (const reference of temporaryRefs) {
-      await attemptCleanup(failures, `Remove temporary ref ${reference}`, () =>
-        gitRunner(["update-ref", "-d", reference]),
-      );
-    }
-    await attemptCleanup(failures, "Release the update lock", releaseLock);
-  };
+  const transaction = await beginUpdateTransaction(workspace, gitRunner);
 
   let result: PatchworksResult;
   try {
-    const plan = await planUpdate(workspace, gitRunner, options.rebase ?? false, temporaryRefs);
+    const plan = await planUpdate(
+      workspace,
+      gitRunner,
+      options.rebase ?? false,
+      transaction.trackTemporaryRef,
+    );
     if ("nextCommit" in plan) {
-      let patchResult: PatchApplicationResult = {
-        alreadyApplied: false,
-        hadConflicts: false,
-        rejectArtifacts: [],
-        stagedPaths: [],
-      };
-      if (plan.diff.length > 0) {
-        temporaryDirectory = await mkdtemp(path.join(tmpdir(), "patchworks-"));
-        const patchFile = path.join(temporaryDirectory, `${plan.nextCommit}.patch`);
-        await writeFile(patchFile, plan.diff, { encoding: "utf8", flag: "wx" });
-        preparedPaths = await preparePatchPaths(
-          workspace,
-          plan.patchPaths,
-          plan.nextCommit,
-          gitRunner,
-          plan.gitlinkPaths,
-        );
-        patchResult = await applyPatch(
-          workspace,
-          patchFile,
-          plan.nextCommit,
-          preparedPaths,
-          gitRunner,
-          patchRecovery,
-        );
-      }
-
-      const { configFile, nextCommit } = plan;
-      await writePatchworksConfig(
-        configFile.path,
-        { ...configFile.config, commit: nextCommit },
-        configFile.mode,
-      );
-      configToRestore = configFile;
+      const patchResult = await transaction.prepareAndApplyPatch(plan);
+      await transaction.recordConfig(plan.configFile, plan.nextCommit);
       result = await describePreparedUpdate(plan, patchResult, gitRunner);
     } else {
       result = emptyResult(plan.currentCommit);
     }
   } catch (error) {
-    try {
-      if (configToRestore) {
-        const { path: configPath, contents, mode } = configToRestore;
-        await attemptCleanup(failures, "Restore .patchworks.json", () =>
-          replacePatchworksConfig(configPath, contents, mode),
-        );
-      }
-      await attemptCleanup(failures, "Restore patch paths", () =>
-        rollbackPatch(workspace, preparedPaths, patchRecovery, gitRunner, failures),
-      );
-    } finally {
-      await cleanUp();
-    }
-    if (failures.length > 0) {
-      const original = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `${original}\n\nPatchworks recovery or cleanup also failed:\n${failures.join("\n")}`,
-        { cause: error },
-      );
-    }
-    throw error;
+    return transaction.rollback(error);
   }
 
-  await cleanUp();
-  result.warnings.push(...failures);
+  result.warnings.push(...(await transaction.release()));
   return result;
 }

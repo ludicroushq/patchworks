@@ -1,16 +1,12 @@
 import { access, mkdir, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createGitRunner, type GitRunner } from "../../src/core/git.js";
+import { createGitRunner } from "../../src/core/git.js";
+import type { GitRunner } from "../../src/core/git.js";
 import { parsePatchworksConfig } from "../../src/update/config.js";
 import { runPatchworksUpdate } from "../../src/update/index.js";
-import {
-  commitAll,
-  createBasicRepositories,
-  git,
-  type TestRepository,
-  writePatchworksConfig,
-} from "./helpers.js";
+import { commitAll, createBasicRepositories, git, writePatchworksConfig } from "./helpers.js";
+import type { TestRepository } from "./helpers.js";
 
 const roots = new Set<string>();
 

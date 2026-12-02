@@ -9,8 +9,8 @@ import {
   git,
   initializeGitRepository,
   writePatchworksConfig,
-  type TestRepository,
 } from "./helpers.js";
+import type { TestRepository } from "./helpers.js";
 
 const roots = new Set<string>();
 
@@ -158,6 +158,48 @@ describe("Patchworks update integration", () => {
     expect(
       await git(repositories.project, "for-each-ref", "--format=%(refname)", "refs/patchworks"),
     ).toBe("");
+  });
+
+  it("rolls back and reapplies exact paths and bytes for unusual filenames", async () => {
+    const { project, template } = await fixture();
+    const tracked = "-更新 notes\ncontinued.txt";
+    const added = "new notes\ncontinued.txt";
+    const previousBytes = Buffer.from([0, 1, 255]);
+    const updatedBytes = Buffer.from([0, 2, 128]);
+    const addedBytes = Buffer.from([0, 3, 254]);
+    for (const repository of [template, project]) {
+      await writeFile(path.join(repository, tracked), previousBytes);
+    }
+    const currentCommit = await commitAll(template, "add unusual tracked filename");
+    await writePatchworksConfig(project, template, currentCommit);
+    await commitAll(project, "track the corresponding template commit");
+    await writeFile(path.join(template, tracked), updatedBytes);
+    await writeFile(path.join(template, added), addedBytes);
+    const nextCommit = await commitAll(template, "update files with unusual names");
+
+    const realGit = createGitRunner(project);
+    const failure = new Error("injected status collection failure");
+    await expect(
+      runPatchworksUpdate({
+        workspace: project,
+        gitRunner: async (args, options) => {
+          if (args[0] === "diff" && args.includes("HEAD")) throw failure;
+          return realGit(args, options);
+        },
+      }),
+    ).rejects.toBe(failure);
+    expect(await readFile(path.join(project, tracked))).toEqual(previousBytes);
+    await expect(readFile(path.join(project, added))).rejects.toThrow("ENOENT");
+    expect(await git(project, "status", "--porcelain")).toBe("");
+
+    const result = await runPatchworksUpdate({ workspace: project });
+    expect(result).toMatchObject({ status: "updated", currentCommit, nextCommit, stagedFiles: [] });
+    const changedFiles = new Set([".patchworks.json", tracked, added]);
+    expect(new Set(result.changedFiles)).toEqual(changedFiles);
+    const unstaged = await git(project, "diff", "--name-only", "-z");
+    expect(new Set(unstaged.split("\0").filter(Boolean))).toEqual(changedFiles);
+    expect(await readFile(path.join(project, tracked))).toEqual(updatedBytes);
+    expect(await readFile(path.join(project, added))).toEqual(addedBytes);
   });
 
   it("walks merge-heavy templates on the deterministic first-parent path", async () => {

@@ -41,7 +41,7 @@ jobs:
         uses: ./.github/actions/setup
 
       - name: Build package
-        run: bun run --filter patchworks build
+        run: mise exec -- bun run --filter patchworks build
 
       - name: Set up minimum supported Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0

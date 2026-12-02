@@ -29,7 +29,7 @@ jobs:
         uses: ./.github/actions/setup
 
       - name: Check repository
-        run: bun run check
+        run: mise exec -- bun run check
 
       - name: Create release pull request or publish
         id: changesets

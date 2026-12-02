@@ -22,7 +22,7 @@ type FixtureOptions = {
     | "gitlink-replace";
   token: string;
   race?: "absent" | "existing";
-  interruptPull?: boolean;
+  pullCreationFailure?: "before-create" | "after-create";
 };
 
 type PullRequest = { head: string; base: string; title: string; body: string };
@@ -36,7 +36,7 @@ function parseTransportEvent(line: string): TransportEvent {
   const { command, code, args, stderr } = event;
   if (command === "competing push") {
     assert.ok(typeof code === "number", `Invalid fixture Git transport code: ${line}`);
-    return { ...event, command, code };
+    return { command, code };
   }
   assert.ok(
     (command === "push" || command === "ls-remote") &&
@@ -45,7 +45,7 @@ function parseTransportEvent(line: string): TransportEvent {
       typeof stderr === "string",
     `Invalid fixture Git transport event: ${line}`,
   );
-  return { ...event, command, code, args, stderr };
+  return { command, code, args, stderr };
 }
 
 async function commit(cwd: string, env: NodeJS.ProcessEnv, message: string, body?: string) {
@@ -187,7 +187,13 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
         if (request.method === "GET") {
           assert.equal(url.searchParams.get("head"), `fixtures:${branch}`);
           const state = url.searchParams.get("state");
-          requests.push(`pulls:${state}`);
+          if (url.searchParams.has("base")) {
+            assert.equal(url.searchParams.get("base"), base);
+            assert.equal(state, "open");
+            requests.push("pulls:open:base");
+          } else {
+            requests.push(`pulls:${state}`);
+          }
           if (state === "open") return Response.json(openPull ? [openPull] : []);
           assert.equal(state, "closed");
           return Response.json(
@@ -207,8 +213,8 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
         assert.equal(openPull, undefined, "Unexpected duplicate PR creation");
         const sha = await readRef();
         assert.ok(sha, "The branch must be pushed before PR creation");
-        pulls.push({ ...payload, head, base: baseBranch, title, body });
-        if (options.interruptPull) {
+        pulls.push({ head, base: baseBranch, title, body });
+        if (options.pullCreationFailure === "before-create") {
           return Response.json({ message: "Fixture PR creation unavailable" }, { status: 503 });
         }
         openPull = {
@@ -218,6 +224,12 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
           head: { ref: branch, sha, repo: { full_name: repository } },
           base: { ref: base, repo: { full_name: repository } },
         };
+        if (options.pullCreationFailure === "after-create") {
+          return Response.json(
+            { message: "Fixture PR acknowledgement unavailable" },
+            { status: 503 },
+          );
+        }
         return Response.json(openPull, { status: 201 });
       } catch (error) {
         apiErrors.push(error);

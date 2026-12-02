@@ -2,7 +2,8 @@ import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyPatchSafely, type CommandResult, type GitRunner } from "../../src/update/index.js";
+import { applyPatchSafely } from "../../src/update/index.js";
+import type { CommandResult, GitRunner } from "../../src/update/index.js";
 
 function result(code: number, stdout = "", stderr = ""): CommandResult {
   return { code, stdout, stderr };

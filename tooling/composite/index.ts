@@ -234,7 +234,7 @@ export async function verifyComposite(
     {
       change: "clean",
       token: defaultToken,
-      interruptPull: true,
+      pullCreationFailure: "before-create",
     },
     async (fixture, execute) => {
       failed(await execute(), "pull_request", /503|Fixture PR creation unavailable/);
@@ -262,6 +262,21 @@ export async function verifyComposite(
       assert.deepEqual(await fixture.readTransport(), priorTransport);
       assert.equal(fixture.pulls.length, 1);
       assert.equal(await fixture.readRef(), head);
+    },
+  );
+
+  await scenario(
+    "lost-creation-acknowledgement",
+    { change: "clean", token: defaultToken, pullCreationFailure: "after-create" },
+    async (fixture, execute) => {
+      await checkPublication(fixture, await execute());
+      assert.deepEqual(fixture.requests, [
+        "pulls:open",
+        "branch",
+        "pulls:open",
+        "create pull",
+        "pulls:open:base",
+      ]);
     },
   );
 
