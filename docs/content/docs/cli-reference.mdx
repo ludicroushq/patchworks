@@ -25,6 +25,9 @@ patchworks create <repository> [destination] [options]
 | `repository` | HTTPS, SSH, SCP-style, or local Git repository to use as the template |
 | `destination` | Destination directory; Patchworks prompts with the repository name when omitted |
 
+Press Enter to use the suggested directory name, or Ctrl+C to cancel before
+cloning.
+
 ### Options
 
 | Option | Description |
@@ -80,11 +83,14 @@ patchworks update [options]
 | `--report <path>` | Write the successful run result as formatted JSON |
 | `--rebase` | Explicitly apply an aggregate diff when the recorded commit is no longer on the template branch's first-parent history |
 
-`update` resolves the repository root from the current directory and requires a
-completely clean working tree. It fetches the configured branch into a temporary
-Git ref without adding a remote, locates the next first-parent commit, and
-applies that commit's strict binary patch. `.patchworks.json` advances to the
-prepared commit.
+`update` normally resolves the repository root from the current directory. Set
+`GITHUB_WORKSPACE` to select the directory where Patchworks looks for the
+repository. The GitHub Action sets this to the checked-out project directory.
+
+The repository must have a completely clean working tree. Patchworks fetches
+the configured branch into a temporary Git ref without adding a remote,
+locates the next first-parent commit, and applies that commit's strict binary
+patch. `.patchworks.json` advances to the prepared commit.
 
 The result is intentionally not committed or pushed. Normal file changes are
 left unstaged. Review it with:

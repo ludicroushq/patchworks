@@ -142,7 +142,9 @@ describe("Patchworks update integration", () => {
     const progress: string[] = [];
     const result = await runPatchworksUpdate({
       workspace: repositories.project,
-      onProgress: (message) => progress.push(message),
+      onProgress: (message) => {
+        progress.push(message);
+      },
     });
 
     expect(await readFile(path.join(repositories.project, "hello.txt"), "utf8")).toBe(
@@ -279,7 +281,9 @@ describe("Patchworks update integration", () => {
     const progress: string[] = [];
     const result = await runPatchworksUpdate({
       workspace: repositories.project,
-      onProgress: (message) => progress.push(message),
+      onProgress: (message) => {
+        progress.push(message);
+      },
     });
     expect(result.status).toBe("conflicts");
     expect(result.hadConflicts).toBe(true);

@@ -14,7 +14,11 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import * as readline from "node:readline/promises";
+import { PassThrough } from "node:stream";
+import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -25,6 +29,8 @@ import { prepareDestination, promoteRepository } from "../../src/create/destinat
 import { createPatchworksCommitEnv } from "../../src/create/git.js";
 import { createRepository } from "../../src/create/index.js";
 import { inferRepositoryName, validateRepository } from "../../src/create/repository-input.js";
+
+vi.mock(import("node:readline/promises"), { spy: true });
 
 async function run(executable: string, args: string[], cwd: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -327,6 +333,87 @@ describe("creating repositories", () => {
   afterEach(async () => {
     vi.unstubAllEnvs();
     await rm(temporaryRoot, { force: true, recursive: true });
+  });
+
+  describe("create command", () => {
+    let template: string;
+    let previousExitCode: typeof process.exitCode;
+
+    beforeEach(async () => {
+      previousExitCode = process.exitCode;
+      process.exitCode = 0;
+      template = path.join(temporaryRoot, "template.git");
+      await initializeRepository(template);
+      await writeFile(path.join(template, "README.md"), "template\n");
+      await commitAll(template);
+      vi.spyOn(process, "cwd").mockReturnValue(temporaryRoot);
+      vi.stubEnv("GITHUB_ACTIONS", "true");
+      vi.stubEnv("GITHUB_ACTOR", "test-creator");
+      vi.stubEnv("GITHUB_ACTOR_ID", undefined);
+    });
+
+    afterEach(() => {
+      process.exitCode = previousExitCode;
+    });
+
+    function answerDestinationPrompt(answer: string) {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const terminal = readline.createInterface({ input: stdin, output: stdout, terminal: true });
+      vi.mocked(readline.createInterface).mockReturnValueOnce(terminal);
+      const command = runCli([createCommand], {
+        argSource: ["node", "patchworks", "create", template],
+      });
+
+      stdin.write(answer);
+      return { command, stdout };
+    }
+
+    it.each([
+      { answer: "\n", destination: "template" },
+      { answer: "new project\n", destination: "new project" },
+    ])("creates $destination from the prompt answer", async ({ answer, destination }) => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const { command, stdout } = answerDestinationPrompt(answer);
+      await command;
+
+      expect(stripVTControlCharacters(String(stdout.read()))).toContain(
+        "Enter destination folder (template): ",
+      );
+      const createdPath = path.join(temporaryRoot, destination);
+      expect(await readFile(path.join(createdPath, "README.md"), "utf8")).toBe("template\n");
+      expect(stripVTControlCharacters(String(log.mock.lastCall?.[0]))).toContain(
+        `- Destination: ${createdPath}`,
+      );
+    });
+
+    it("exits with a diagnostic when the destination is already in use", async () => {
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      await runCli([createCommand], {
+        argSource: ["node", "patchworks", "create", template, "template.git"],
+      });
+
+      expect(process.exitCode).toBe(1);
+      expect(stripVTControlCharacters(String(errorLog.mock.lastCall?.[0]))).toBe(
+        `Error creating repository: Destination '${template}' already exists and is not empty.`,
+      );
+      expect((await readdir(temporaryRoot)).sort()).toEqual([".gitconfig", "template.git"]);
+    });
+
+    it("cancels on Ctrl+C without starting the clone", async () => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const { command } = answerDestinationPrompt("\u0003");
+
+      // A closed readline can still leave its question pending. Check that the command settles.
+      await expect(Promise.race([command.then(() => true), setImmediate(false)])).resolves.toBe(
+        true,
+      );
+      expect(log.mock.calls.map(([line]) => stripVTControlCharacters(String(line)))).toEqual([
+        "\nOperation cancelled by user",
+      ]);
+      expect(process.exitCode).toBe(0);
+      expect((await readdir(temporaryRoot)).sort()).toEqual([".gitconfig", "template.git"]);
+    });
   });
 
   it("uses the CLI environment for commit attribution", async () => {
@@ -661,7 +748,9 @@ describe("creating repositories", () => {
     await expect(
       create({
         destination,
-        onProgress: (message) => progress.push(message),
+        onProgress: (message) => {
+          progress.push(message);
+        },
         repoUrl: path.join(temporaryRoot, "missing-template"),
       }),
     ).rejects.toThrow("git clone");

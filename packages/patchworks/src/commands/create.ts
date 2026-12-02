@@ -11,17 +11,18 @@ async function promptForDestination(defaultName: string): Promise<string | null>
     input: process.stdin,
     output: process.stdout,
   });
-  let interrupted = false;
+  const abortController = new AbortController();
   readline.once("SIGINT", () => {
-    interrupted = true;
-    readline.close();
+    abortController.abort();
   });
 
   try {
-    const answer = await readline.question(`Enter destination folder (${defaultName}): `);
+    const answer = await readline.question(`Enter destination folder (${defaultName}): `, {
+      signal: abortController.signal,
+    });
     return answer.trim().length === 0 ? defaultName : answer;
   } catch (error) {
-    if (interrupted) {
+    if (abortController.signal.aborted) {
       return null;
     }
     throw error;
