@@ -41,7 +41,7 @@ describe("Patchworks update integration", () => {
     await rm(path.join(template, "item"), { recursive: true });
     await writeFile(path.join(template, "item"), "replacement\n");
     const next = await commitAll(template, "template: replace directory");
-    return { project, next };
+    return { project, template, current, next };
   }
 
   it("applies a tracked directory-to-file replacement without staging files", async () => {
@@ -64,6 +64,36 @@ describe("Patchworks update integration", () => {
       "already exists as an ignored or untracked file",
     );
     expect(await readFile(ignored, "utf8")).toBe("keep\n");
+  });
+
+  it("stops before mutating an update when a directory replacement fails the strict check", async () => {
+    const { project, template } = await directoryReplacement();
+    await writeFile(path.join(template, "hello.txt"), "template edit\n");
+    await git(template, "add", "--", "hello.txt");
+    await git(template, "commit", "--amend", "--no-edit");
+    const child = path.join(project, "item", "nested", "child");
+    await writeFile(child, "downstream edit\n");
+    await commitAll(project, "project: edit the tracked child");
+
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(
+      "Cannot safely apply the directory-to-file replacement at item",
+    );
+    expect(await readFile(child, "utf8")).toBe("downstream edit\n");
+    expect(await readFile(path.join(project, "hello.txt"), "utf8")).toBe("version one\n");
+    expect(await git(project, "status", "--porcelain")).toBe("");
+  });
+
+  it("stops before replacing a tracked directory with a gitlink", async () => {
+    const { project, template, current } = await directoryReplacement();
+    await rm(path.join(template, "item"));
+    await git(template, "update-index", "--add", "--cacheinfo", `160000,${current},item`);
+    await git(template, "commit", "--amend", "--no-edit");
+
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(
+      "Cannot replace tracked directory item with a gitlink",
+    );
+    expect(await readFile(path.join(project, "item", "nested", "child"), "utf8")).toBe("original\n");
+    expect(await git(project, "status", "--porcelain")).toBe("");
   });
 
   it("restores a replaced tracked directory after a later error", async () => {

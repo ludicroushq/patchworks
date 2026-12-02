@@ -151,6 +151,11 @@ export async function preparePatchPaths(
       );
     }
 
+    if (replacesDirectory && gitlinkPaths.has(relativePath)) {
+      throw new Error(
+        `Cannot replace tracked directory ${relativePath} with a gitlink while keeping its removed files unstaged.`,
+      );
+    }
     const rejectPath = `${target}.rej`;
     if (await pathState(rejectPath)) {
       throw new Error(
@@ -249,15 +254,7 @@ async function createConflictArtifacts(
   recovery?.artifactFiles.push(fullPatch);
   const rejectArtifacts: string[] = [];
 
-  const replacedDirectories: string[] = [];
   for (const prepared of preparedPaths) {
-    if (prepared.replacesDirectory &&
-        !(await pathState(resolveSafePath(workspace, prepared.path)))?.isDirectory()) {
-      replacedDirectories.push(`${prepared.path}/`);
-    }
-  }
-  for (const prepared of preparedPaths) {
-    if (replacedDirectories.some((prefix) => prepared.path.startsWith(prefix))) continue;
     const source = `${resolveSafePath(workspace, prepared.path)}.rej`;
     await assertSafeAncestors(workspace, source);
     const sourceState = await pathState(source);
@@ -341,6 +338,13 @@ export async function applyPatch(
     };
   }
 
+  // Reject mode can partially remove files before a directory replacement fails.
+  const replacement = preparedPaths.find(({ replacesDirectory }) => replacesDirectory);
+  if (replacement) {
+    throw new Error(
+      `Cannot safely apply the directory-to-file replacement at ${replacement.path}. Resolve the patch conflict before retrying.`,
+    );
+  }
   if (recovery) recovery.mode = "reject";
   const result = await gitRunner(
     ["apply", "--reject", ...commonArguments],
@@ -350,7 +354,7 @@ export async function applyPatch(
   if (result.code === 0 && !hasGitlink) {
     await markNewFilesForReview(
       workspace,
-      preparedPaths.filter(({ wasTracked, replacesDirectory }) => !wasTracked && !replacesDirectory).map(({ path }) => path),
+      preparedPaths.filter(({ wasTracked }) => !wasTracked).map(({ path }) => path),
       gitRunner,
     );
     return {
@@ -372,7 +376,7 @@ export async function applyPatch(
     workspace,
     [
       ...preparedPaths
-        .filter(({ wasTracked, replacesDirectory }) => !wasTracked && !replacesDirectory)
+        .filter(({ wasTracked }) => !wasTracked)
         .map(({ path }) => path),
       artifacts.fullPatch,
       ...artifacts.rejectArtifacts,
