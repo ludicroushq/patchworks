@@ -1,7 +1,7 @@
 import { run } from "@drizzle-team/brocli";
 import { promises as fs } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { updateCommand } from "../../src/commands/update.js";
 import { runPatchworksUpdate } from "../../src/update/index.js";
 import type { PatchworksResult } from "../../src/update/index.js";
@@ -34,7 +34,12 @@ describe("update command", () => {
     mockedUpdate.mockResolvedValue(updateResult);
   });
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("runs a normal update without writing a report", async () => {
+    vi.stubEnv("GITHUB_WORKSPACE", undefined);
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const writeFile = vi.spyOn(fs, "writeFile").mockResolvedValue();
     mockedUpdate.mockImplementationOnce(async (options) => {
@@ -46,6 +51,7 @@ describe("update command", () => {
 
     expect(mockedUpdate).toHaveBeenCalledTimes(1);
     expect(mockedUpdate.mock.lastCall?.[0]?.rebase).toBe(false);
+    expect(mockedUpdate.mock.lastCall?.[0]?.workspace).toBe(process.cwd());
     expect(writeFile).not.toHaveBeenCalled();
     expect(log.mock.calls.slice(0, 2)).toEqual([
       ["Fetching template history..."],
@@ -55,6 +61,15 @@ describe("update command", () => {
     expect(stripVTControlCharacters(String(log.mock.lastCall?.[0]))).toBe(
       "No template updates to apply.",
     );
+  });
+
+  it.each(["/runner/work/repository", ""])("forwards GITHUB_WORKSPACE %j", async (workspace) => {
+    vi.stubEnv("GITHUB_WORKSPACE", workspace);
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await run([updateCommand], { argSource: ["node", "patchworks", "update"] });
+
+    expect(mockedUpdate.mock.lastCall?.[0]?.workspace).toBe(workspace);
   });
 
   it("forwards --rebase and writes the complete JSON report", async () => {

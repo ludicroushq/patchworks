@@ -1,4 +1,6 @@
+import { run as runCli } from "@drizzle-team/brocli";
 import { spawn } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import {
   chmod,
   lstat,
@@ -14,10 +16,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { version as packageVersion } from "../../package.json";
+import { createCommand } from "../../src/commands/create.js";
 import { buildPatchworksWorkflow } from "../../src/create/control-files.js";
+import { prepareDestination, promoteRepository } from "../../src/create/destination.js";
 import { createPatchworksCommitEnv } from "../../src/create/git.js";
 import { createRepository } from "../../src/create/index.js";
 import { inferRepositoryName, validateRepository } from "../../src/create/repository-input.js";
@@ -301,7 +305,7 @@ describe("buildPatchworksWorkflow", () => {
   });
 });
 
-describe("createRepository", () => {
+describe("creating repositories", () => {
   let temporaryRoot: string;
   let createEnv: NodeJS.ProcessEnv;
 
@@ -317,7 +321,28 @@ describe("createRepository", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await rm(temporaryRoot, { force: true, recursive: true });
+  });
+
+  it("uses the CLI environment for commit attribution", async () => {
+    const template = path.join(temporaryRoot, "template");
+    await initializeRepository(template);
+    await writeFile(path.join(template, "README.md"), "template\n");
+    await commitAll(template);
+    const destination = path.join(temporaryRoot, "generated");
+    vi.stubEnv("GITHUB_ACTIONS", "true");
+    vi.stubEnv("GITHUB_ACTOR", "github-actions[bot]");
+    vi.stubEnv("GITHUB_ACTOR_ID", "1234567");
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await runCli([createCommand], {
+      argSource: ["node", "patchworks", "create", template, destination, "--branch", "main"],
+    });
+
+    const identities = await git(["log", "-2", "--format=%an <%ae>"], destination);
+    const identity = "github-actions[bot] <1234567+github-actions[bot]@users.noreply.github.com>";
+    expect(identities.split("\n")).toEqual([identity, identity]);
   });
 
   it("creates parentless history from the exact template tree", async () => {
@@ -469,6 +494,58 @@ describe("createRepository", () => {
     expect(
       (await readdir(temporaryRoot)).some((name) => name.startsWith(".patchworks-create-")),
     ).toBe(false);
+  });
+
+  it.each([
+    { destinationExisted: false, errorMessage: "was created concurrently" },
+    { destinationExisted: true, errorMessage: "changed while creating it" },
+  ])(
+    "preserves destination data when the destination $errorMessage",
+    async ({ destinationExisted, errorMessage }) => {
+      const template = path.join(temporaryRoot, "template");
+      await initializeRepository(template);
+      await writeFile(path.join(template, "README.md"), "template\n");
+      await commitAll(template);
+
+      const destination = path.join(temporaryRoot, "generated");
+      const markerPath = path.join(destination, "keep.txt");
+      if (destinationExisted) {
+        await mkdir(destination);
+      }
+
+      await expect(
+        create({
+          branch: "main",
+          destination,
+          onProgress: (message) => {
+            if (message.startsWith("Cloning ")) {
+              if (!destinationExisted) {
+                mkdirSync(destination);
+              }
+              writeFileSync(markerPath, "keep\n");
+            }
+          },
+          repoUrl: template,
+        }),
+      ).rejects.toThrow(errorMessage);
+
+      expect(await readdir(destination)).toEqual(["keep.txt"]);
+      expect(await readFile(markerPath, "utf8")).toBe("keep\n");
+      expect(
+        (await readdir(temporaryRoot)).some((name) => name.startsWith(".patchworks-create-")),
+      ).toBe(false);
+    },
+  );
+
+  it("restores the existing empty destination if the staged repository cannot be renamed", async () => {
+    const destination = path.join(temporaryRoot, "generated");
+    await mkdir(destination);
+    const target = await prepareDestination(destination);
+
+    await expect(
+      promoteRepository(path.join(temporaryRoot, "missing-staging-directory"), target),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readdir(destination)).toEqual([]);
   });
 
   it("atomically replaces an existing empty destination on success", async () => {

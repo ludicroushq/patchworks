@@ -131,7 +131,7 @@ async function resolveCommitIdentity(cwd: string, env: NodeJS.ProcessEnv): Promi
 /** Build an isolated commit environment without inheriting Git hooks or overrides. */
 export async function createPatchworksCommitEnv(
   cwd: string,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv,
 ): Promise<NodeJS.ProcessEnv> {
   const commitEnv = sanitizedGitEnvironment(env);
   const identity = await resolveCommitIdentity(cwd, commitEnv);

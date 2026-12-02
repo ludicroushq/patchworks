@@ -18,10 +18,6 @@ export type PatchworksRunOptions = {
   rebase?: boolean;
 };
 
-function initialWorkspace(explicitWorkspace?: string): string {
-  return path.resolve(explicitWorkspace ?? process.env["GITHUB_WORKSPACE"] ?? process.cwd());
-}
-
 async function repositoryRoot(
   candidate: string,
   injectedRunner?: GitRunner,
@@ -47,7 +43,7 @@ export async function runPatchworksUpdate(
 ): Promise<PatchworksResult> {
   const { onProgress } = options;
   const { workspace, gitRunner } = await repositoryRoot(
-    initialWorkspace(options.workspace),
+    path.resolve(options.workspace ?? process.cwd()),
     options.gitRunner,
   );
   const transaction = await beginUpdateTransaction(workspace, gitRunner);

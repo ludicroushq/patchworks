@@ -18,7 +18,7 @@ import {
 export type CreateRepositoryOptions = {
   branch?: string;
   destination: string;
-  env?: NodeJS.ProcessEnv;
+  env: NodeJS.ProcessEnv;
   onProgress?: (message: string) => void;
   repoUrl: string;
 };
@@ -37,7 +37,7 @@ export async function createRepository(
   const repository = resolveRepositoryLocation(options.repoUrl, process.cwd());
   const target = await prepareDestination(options.destination);
   const { destination, parentDirectory } = target;
-  const env = options.env ?? process.env;
+  const { env } = options;
 
   let branch = options.branch;
   if (branch === undefined) {
