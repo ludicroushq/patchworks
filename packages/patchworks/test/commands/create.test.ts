@@ -27,7 +27,7 @@ import { createRepository } from "../../src/create/index.js";
 import { inferRepositoryName, validateRepository } from "../../src/create/repository-input.js";
 
 async function run(executable: string, args: string[], cwd: string): Promise<string> {
-  return await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
@@ -54,7 +54,7 @@ async function run(executable: string, args: string[], cwd: string): Promise<str
 }
 
 async function git(args: string[], cwd: string): Promise<string> {
-  return await run("git", args, cwd);
+  return run("git", args, cwd);
 }
 
 async function initializeRepository(repository: string): Promise<void> {
@@ -268,26 +268,30 @@ describe("repository input validation", () => {
   });
 
   it("rejects option-like repositories and embedded credentials", () => {
-    expect(() => validateRepository("--upload-pack=malicious")).toThrow(
-      "Invalid template repository",
-    );
-    expect(() => validateRepository("https://token@github.com/org/template.git")).toThrow(
-      "must not contain embedded credentials",
-    );
-    expect(() => validateRepository("https://github.com/org/template.git?token=secret")).toThrow(
-      "must not contain a query string or fragment",
-    );
+    expect(() => {
+      validateRepository("--upload-pack=malicious");
+    }).toThrow("Invalid template repository");
+    expect(() => {
+      validateRepository("https://token@github.com/org/template.git");
+    }).toThrow("must not contain embedded credentials");
+    expect(() => {
+      validateRepository("https://github.com/org/template.git?token=secret");
+    }).toThrow("must not contain a query string or fragment");
   });
 
   it("rejects empty values and URLs without a repository name", () => {
-    expect(() => validateRepository(" ")).toThrow("must be a non-empty");
+    expect(() => {
+      validateRepository(" ");
+    }).toThrow("must be a non-empty");
     expect(() => inferRepositoryName("https://github.com/")).toThrow(
       "Unable to determine a destination",
     );
-    expect(() => validateRepository("https://[")).toThrow("Invalid template repository URL");
-    expect(() => validateRepository("ssh://git:secret@github.com/org/template.git")).toThrow(
-      "must not contain embedded credentials",
-    );
+    expect(() => {
+      validateRepository("https://[");
+    }).toThrow("Invalid template repository URL");
+    expect(() => {
+      validateRepository("ssh://git:secret@github.com/org/template.git");
+    }).toThrow("must not contain embedded credentials");
   });
 });
 
@@ -309,8 +313,8 @@ describe("creating repositories", () => {
   let temporaryRoot: string;
   let createEnv: NodeJS.ProcessEnv;
 
-  function create(options: Omit<Parameters<typeof createRepository>[0], "env">) {
-    return createRepository({ ...options, env: createEnv });
+  function create(options: Omit<Parameters<typeof createRepository>[0], "cwd" | "env">) {
+    return createRepository({ ...options, cwd: temporaryRoot, env: createEnv });
   }
 
   beforeEach(async () => {
@@ -379,15 +383,16 @@ describe("creating repositories", () => {
 
     const templateCommit = await git(["rev-parse", "HEAD"], template);
     const templateTree = await git(["rev-parse", "HEAD^{tree}"], template);
-    const templateInput = path.relative(process.cwd(), template);
+    const templateInput = path.relative(temporaryRoot, template);
     const destination = path.join(temporaryRoot, "generated");
 
     const result = await create({
-      destination,
+      destination: "generated",
       repoUrl: templateInput,
     });
 
     expect(result.branch).toBe("main");
+    expect(result.destination).toBe(destination);
     expect(result.templateCommit).toBe(templateCommit);
     const initialCommit = await git(["rev-parse", "HEAD^"], destination);
     expect(initialCommit).toBe(result.initialCommit);
@@ -540,7 +545,7 @@ describe("creating repositories", () => {
   it("restores the existing empty destination if the staged repository cannot be renamed", async () => {
     const destination = path.join(temporaryRoot, "generated");
     await mkdir(destination);
-    const target = await prepareDestination(destination);
+    const target = await prepareDestination(destination, temporaryRoot);
 
     await expect(
       promoteRepository(path.join(temporaryRoot, "missing-staging-directory"), target),
@@ -578,6 +583,7 @@ describe("creating repositories", () => {
     const destination = path.join(temporaryRoot, "generated");
 
     const result = await createRepository({
+      cwd: temporaryRoot,
       destination,
       env: {
         ...createEnv,
@@ -636,6 +642,7 @@ describe("creating repositories", () => {
     await expect(
       createRepository({
         branch: "main",
+        cwd: temporaryRoot,
         destination,
         env: isolatedLocalGitEnvironment(emptyConfig),
         repoUrl: template,

@@ -17,6 +17,7 @@ import {
 
 export type CreateRepositoryOptions = {
   branch?: string;
+  cwd: string;
   destination: string;
   env: NodeJS.ProcessEnv;
   onProgress?: (message: string) => void;
@@ -33,11 +34,11 @@ export type CreateRepositoryResult = {
 export async function createRepository(
   options: CreateRepositoryOptions,
 ): Promise<CreateRepositoryResult> {
+  const { cwd, env } = options;
   validateRepository(options.repoUrl);
-  const repository = resolveRepositoryLocation(options.repoUrl, process.cwd());
-  const target = await prepareDestination(options.destination);
+  const repository = resolveRepositoryLocation(options.repoUrl, cwd);
+  const target = await prepareDestination(options.destination, cwd);
   const { destination, parentDirectory } = target;
-  const { env } = options;
 
   let branch = options.branch;
   if (branch === undefined) {
@@ -50,7 +51,7 @@ export async function createRepository(
   }
   await validateBranch(branch, parentDirectory);
 
-  const commitEnv = await createPatchworksCommitEnv(process.cwd(), env);
+  const commitEnv = await createPatchworksCommitEnv(cwd, env);
 
   const stagingDirectory = await createStagingDirectory(parentDirectory);
 

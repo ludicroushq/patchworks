@@ -10,7 +10,10 @@ type Destination = {
   destinationExisted: boolean;
 };
 
-export async function prepareDestination(destinationInput: string): Promise<Destination> {
+export async function prepareDestination(
+  destinationInput: string,
+  cwd: string,
+): Promise<Destination> {
   if (
     destinationInput.length === 0 ||
     destinationInput.trim().length === 0 ||
@@ -19,7 +22,7 @@ export async function prepareDestination(destinationInput: string): Promise<Dest
     throw new Error("Destination must be a non-empty directory path.");
   }
 
-  const destination = path.resolve(destinationInput);
+  const destination = path.resolve(cwd, destinationInput);
   if (destination === path.parse(destination).root) {
     throw new Error("The filesystem root cannot be used as a destination.");
   }
@@ -38,7 +41,7 @@ export async function prepareDestination(destinationInput: string): Promise<Dest
 }
 
 export async function createStagingDirectory(parentDirectory: string): Promise<string> {
-  return await mkdtemp(path.join(parentDirectory, ".patchworks-create-"));
+  return mkdtemp(path.join(parentDirectory, ".patchworks-create-"));
 }
 
 async function inspectDestination(destination: string): Promise<boolean> {

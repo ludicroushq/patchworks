@@ -8,6 +8,7 @@
     "noEmit": true,
     "module": "ESNext",
     "jsx": "react-jsx",
+    "types": ["node"],
     "incremental": true,
     "paths": {
       "@/*": ["./src/*"],

@@ -265,7 +265,7 @@ describe("Patchworks publisher", () => {
       await expect(publishUpdate({ ...options, expectedBranch })).rejects.toThrow("stale info");
       const remaining = git(remote, "for-each-ref", "--format=%(objectname)", branchRef);
       expect(remaining).toBe(change === "deleted" ? "" : git(workspace, "rev-parse", "HEAD"));
-      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(fetchImpl).toHaveBeenCalledOnce();
     },
   );
 
@@ -289,7 +289,7 @@ describe("Patchworks publisher", () => {
       /Pushed [0-9a-f]{40}.*remote base or update branch changed/,
     );
 
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledOnce();
     expect(git(remote, "rev-parse", branchRef)).toMatch(/^[0-9a-f]{40}$/);
   });
 
@@ -337,8 +337,9 @@ describe("Patchworks publisher", () => {
   it("leaves the branch and reports recovery steps when the follow-up PR points to another commit", async () => {
     const { baseSha, fetchImpl, options, pull, remote } = fixture();
     fetchImpl.mockImplementation(async (input, init) => {
-      if (init?.method === "POST")
+      if (init?.method === "POST") {
         return Response.json({ message: "Unavailable" }, { status: 503 });
+      }
       if (!urlOf(input).searchParams.has("base")) return Response.json([]);
       const different = pull();
       different.head.sha = baseSha;

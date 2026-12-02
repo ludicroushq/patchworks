@@ -23,7 +23,7 @@ const updateResult: PatchworksResult = {
   warnings: [],
 };
 
-vi.mock("../../src/update/index.js", () => ({
+vi.mock(import("../../src/update/index.js"), () => ({
   runPatchworksUpdate: vi.fn<typeof runPatchworksUpdate>(),
 }));
 
@@ -49,7 +49,7 @@ describe("update command", () => {
     });
     await run([updateCommand], { argSource: ["node", "patchworks", "update"] });
 
-    expect(mockedUpdate).toHaveBeenCalledTimes(1);
+    expect(mockedUpdate).toHaveBeenCalledOnce();
     expect(mockedUpdate.mock.lastCall?.[0]?.rebase).toBe(false);
     expect(mockedUpdate.mock.lastCall?.[0]?.workspace).toBe(process.cwd());
     expect(writeFile).not.toHaveBeenCalled();
@@ -79,12 +79,70 @@ describe("update command", () => {
       argSource: ["node", "patchworks", "update", "--report", "output.json", "--rebase"],
     });
 
-    expect(mockedUpdate).toHaveBeenCalledTimes(1);
+    expect(mockedUpdate).toHaveBeenCalledOnce();
     expect(mockedUpdate.mock.lastCall?.[0]?.rebase).toBe(true);
     expect(writeFile).toHaveBeenCalledWith(
       "output.json",
       JSON.stringify(updateResult, null, 2),
       "utf8",
     );
+  });
+
+  it("prints the staged gitlink review instructions for a prepared update", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    mockedUpdate.mockResolvedValueOnce({
+      ...updateResult,
+      status: "updated",
+      hasChanges: true,
+      stagedFiles: ["vendor/example"],
+      nextCommit: "b".repeat(40),
+    });
+
+    await run([updateCommand], { argSource: ["node", "patchworks", "update"] });
+
+    expect(log.mock.calls.map(([line]) => stripVTControlCharacters(String(line)))).toEqual([
+      "Prepared Patchworks update aaaaaaa -> bbbbbbb",
+      "Changes are in your working tree. Validate and commit them when ready.",
+      "Gitlink changes remain staged and require git diff --cached review:\nvendor/example",
+    ]);
+  });
+
+  it("prints the reject artifact paths for a conflicted update", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const nextCommit = "b".repeat(40);
+    const rejectFile = `.patchworks-rejects/${nextCommit}/files/sample.txt.rej`;
+    mockedUpdate.mockResolvedValueOnce({
+      ...updateResult,
+      status: "conflicts",
+      hasChanges: true,
+      hadConflicts: true,
+      nextCommit,
+      rejectFiles: [rejectFile],
+    });
+
+    await run([updateCommand], { argSource: ["node", "patchworks", "update"] });
+
+    expect(log.mock.calls.map(([line]) => stripVTControlCharacters(String(line)))).toEqual([
+      "Prepared Patchworks update aaaaaaa -> bbbbbbb with conflicts",
+      `Resolve and remove every reject artifact before committing:\n${rejectFile}`,
+    ]);
+  });
+
+  it("returns a failing exit code and preserves the update diagnostic", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const previousExitCode = process.exitCode;
+    mockedUpdate.mockRejectedValueOnce(new Error("Working tree is not clean."));
+
+    try {
+      await run([updateCommand], { argSource: ["node", "patchworks", "update"] });
+
+      expect(process.exitCode).toBe(1);
+      expect(errorLog.mock.calls.map(([line]) => stripVTControlCharacters(String(line)))).toEqual([
+        "Patchworks update failed:",
+        "Working tree is not clean.",
+      ]);
+    } finally {
+      process.exitCode = previousExitCode;
+    }
   });
 });

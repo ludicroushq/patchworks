@@ -195,11 +195,12 @@ function parseGitStatus(output) {
 
 /** @param {string} body @param {string[]} rejectFiles */
 function replaceRejectSection(body, rejectFiles, hadConflicts = false) {
+  const noRejects = hadConflicts
+    ? "- Conflicts reported; no reject artifact paths were available."
+    : "- None";
   const rejects =
     rejectFiles.length === 0
-      ? hadConflicts
-        ? "- Conflicts reported; no reject artifact paths were available."
-        : "- None"
+      ? noRejects
       : rejectFiles.map((file) => `- \`${displayPath(file)}\``).join("\n");
   const section = `## Rejects\n\n${rejects}`;
   const existing = /(^|\n)## Rejects\s*\n[\s\S]*?(?=\n## |$)/;
@@ -813,7 +814,8 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   );
   const reportedHasChanges = reportValue(report, "hasChanges", "has_changes") === true;
   const hasChanges = changedFiles.length > 0 || reportedHasChanges || hadConflicts;
-  const status = hadConflicts ? "conflicts" : hasChanges ? "updates-ready" : "up-to-date";
+  const cleanStatus = hasChanges ? "updates-ready" : "up-to-date";
+  const status = hadConflicts ? "conflicts" : cleanStatus;
 
   const rawBody = reportValue(report, "prBody", "pr_body");
   const prBody = replaceRejectSection(

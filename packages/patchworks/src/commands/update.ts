@@ -16,7 +16,9 @@ export const updateCommand = command({
     try {
       const result = await runPatchworksUpdate({
         rebase: opts.rebase ?? false,
-        onProgress: (message) => console.log(message),
+        onProgress: (message) => {
+          console.log(message);
+        },
         workspace: process.env["GITHUB_WORKSPACE"] ?? process.cwd(),
       });
 

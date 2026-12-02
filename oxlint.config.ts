@@ -23,6 +23,9 @@ export default defineConfig({
   },
   rules: {
     "eslint/array-callback-return": "error",
+    "eslint/curly": ["error", "multi-line"],
+    "eslint/no-duplicate-imports": ["error", { allowSeparateTypeImports: true }],
+    "eslint/no-nested-ternary": "error",
     "eslint/no-shadow": "error",
     "eslint/no-throw-literal": "error",
     // Cover node:process imports as well as uses of the global process object.
@@ -52,6 +55,7 @@ export default defineConfig({
     "node/no-process-env": "error",
     "typescript/consistent-type-definitions": ["error", "type"],
     "typescript/no-deprecated": "error",
+    "typescript/no-confusing-void-expression": "error",
     "typescript/no-floating-promises": "error",
     "typescript/no-misused-promises": "error",
     "typescript/no-unnecessary-type-assertion": "error",
@@ -62,6 +66,8 @@ export default defineConfig({
     "typescript/no-unsafe-return": "error",
     "typescript/no-unsafe-type-assertion": "error",
     "typescript/no-unnecessary-type-conversion": "error",
+    "typescript/return-await": ["error", "in-try-catch"],
+    "typescript/switch-exhaustiveness-check": "error",
   },
   overrides: [
     {
@@ -90,7 +96,12 @@ export default defineConfig({
     },
     {
       files: ["**/*.test.{ts,tsx,mjs}"],
-      rules: { "vitest/no-duplicate-hooks": "error", "vitest/no-identical-title": "error" },
+      rules: {
+        "vitest/no-duplicate-hooks": "error",
+        "vitest/no-identical-title": "error",
+        "vitest/prefer-called-once": "error",
+        "vitest/prefer-import-in-mock": "error",
+      },
     },
     {
       // Next uses the automatic JSX runtime.

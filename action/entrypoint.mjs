@@ -14,7 +14,7 @@ import {
   writeWarning,
 } from "./runtime.mjs";
 
-const mode = process.argv[2];
+const mode = process.argv[2] ?? "";
 
 function githubContext() {
   const { PATCHWORKS_API_URL, PATCHWORKS_BRANCH, PATCHWORKS_REPOSITORY, PATCHWORKS_TOKEN } =

@@ -84,11 +84,8 @@ export function buildPullRequestBody(input: BuildPullRequestBodyInput): string {
     input.rejectFiles.length === 0
       ? "- None"
       : input.rejectFiles.map((file) => `- \`${escapeCode(file)}\``).join("\n");
-  const diffLink = input.compareUrl
-    ? `- Diff: ${input.compareUrl}`
-    : input.commitUrl
-      ? `- Commit: ${input.commitUrl}`
-      : null;
+  const commitLink = input.commitUrl ? `- Commit: ${input.commitUrl}` : null;
+  const diffLink = input.compareUrl ? `- Diff: ${input.compareUrl}` : commitLink;
   const mode = input.rebased ? "- Mode: explicit rewritten-history rebase" : null;
 
   return [

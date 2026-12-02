@@ -73,8 +73,12 @@ export function runGitProcess(
       chunks.push(chunk);
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => collect(stdoutChunks, chunk));
-    child.stderr?.on("data", (chunk: Buffer) => collect(stderrChunks, chunk));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      collect(stdoutChunks, chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      collect(stderrChunks, chunk);
+    });
     child.on("error", reject);
     child.once("close", (code, signal) => {
       // Git can fail before consuming stdin. Keep its diagnostic in that case.

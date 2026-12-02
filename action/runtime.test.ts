@@ -140,15 +140,15 @@ describe("GitHub command files", () => {
   });
 
   it("rejects output names that could inject commands", () => {
-    expect(() => writeCommandFile(outputFile(), { "safe\nINJECTED": "value" })).toThrow(
-      "Invalid GitHub output name",
-    );
+    expect(() => {
+      writeCommandFile(outputFile(), { "safe\nINJECTED": "value" });
+    }).toThrow("Invalid GitHub output name");
   });
 
   it("requires a command file and serializes nullish values as empty strings", () => {
-    expect(() => writeCommandFile("", { safe: "value" })).toThrow(
-      "GitHub command file path is not available",
-    );
+    expect(() => {
+      writeCommandFile("", { safe: "value" });
+    }).toThrow("GitHub command file path is not available");
 
     const file = outputFile();
     writeCommandFile(file, { empty: null }, () => "fixed");
@@ -225,7 +225,7 @@ describe("preflight", () => {
       skip: "true",
       status: "pull-request-open",
     });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
   it("handles an open pull request without a usable URL", async () => {
@@ -671,8 +671,8 @@ describe("mocked update lifecycle", () => {
 
     expect(rerun.blocked).toBe(true);
     expect(rerun.message).toContain("No merged pull request");
-    expect(checkout).toHaveBeenCalledTimes(1);
-    expect(publish).toHaveBeenCalledTimes(1);
+    expect(checkout).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
     expect(remote.branch).toBe(updateSha);
     expect(remote.openPulls).toEqual([]);
   });
@@ -685,9 +685,9 @@ describe("mocked update lifecycle", () => {
     const rerun = await run();
 
     expect(rerun.outputs).toMatchObject({ skip: "true", pull_request_url: pullUrl });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(checkout).toHaveBeenCalledTimes(1);
-    expect(publish).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(checkout).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -735,7 +735,7 @@ describe("mocked update lifecycle", () => {
     expect(publish).not.toHaveBeenCalled();
 
     await run({ customToken: true, workflowFiles });
-    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledOnce();
   });
 });
 

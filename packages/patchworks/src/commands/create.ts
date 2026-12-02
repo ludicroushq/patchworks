@@ -51,9 +51,12 @@ export const createCommand = command({
 
       const result = await createRepository({
         ...(options.branch === undefined ? {} : { branch: options.branch }),
+        cwd: process.cwd(),
         destination,
         env: process.env,
-        onProgress: (message) => console.log(chalk.blue(message)),
+        onProgress: (message) => {
+          console.log(chalk.blue(message));
+        },
         repoUrl: options.repoUrl,
       });
 

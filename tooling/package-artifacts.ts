@@ -223,7 +223,7 @@ async function verifyCreateAndUpdate(executable: string, directory: string) {
   const templateTree = await git(template, "rev-parse", "HEAD^{tree}");
 
   // The fixture supplies commit identity even when the developer has no global Git config.
-  await run([executable, "create", template, project], template);
+  await run([executable, "create", "../template", "../project"], template);
   const initialHead = await git(project, "rev-parse", "HEAD");
   invariant(
     (await git(project, "rev-parse", "HEAD^1^{tree}")) === templateTree,

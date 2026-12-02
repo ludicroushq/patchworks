@@ -23,4 +23,4 @@ jobs:
         run: mise exec -- bun run check
 
       - name: Publish preview package
-        run: bun run preview:publish
+        run: mise exec -- bun run preview:publish
