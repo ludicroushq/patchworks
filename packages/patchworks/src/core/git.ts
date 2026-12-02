@@ -61,6 +61,7 @@ export function runGitProcess(
     const stderrChunks: Buffer[] = [];
     let outputBytes = 0;
     let outputLimitError: Error | undefined;
+    let inputError: Error | undefined;
 
     const collect = (chunks: Buffer[], chunk: Buffer) => {
       if (outputLimitError) {
@@ -79,10 +80,18 @@ export function runGitProcess(
 
     child.stdout.on("data", (chunk: Buffer) => collect(stdoutChunks, chunk));
     child.stderr.on("data", (chunk: Buffer) => collect(stderrChunks, chunk));
+    child.stdin?.on("error", (error: Error) => {
+      inputError = error;
+    });
     child.once("error", reject);
     child.once("close", (code, signal) => {
       if (outputLimitError) {
         reject(outputLimitError);
+        return;
+      }
+      // A failing Git command may exit before consuming stdin. Preserve its diagnostic.
+      if (inputError && code === 0) {
+        reject(inputError);
         return;
       }
       resolve({
@@ -105,7 +114,7 @@ export function createGitRunner(workspace: string): GitRunner {
         GIT_TERMINAL_PROMPT: "0",
         LC_ALL: "C",
       },
-      input: options.input ?? "",
+      ...(options.input === undefined ? {} : { input: options.input }),
       maxOutputBytes: options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
     });
     const code = exitCode ?? 1;
