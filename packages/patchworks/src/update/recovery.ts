@@ -6,20 +6,12 @@ import process from "node:process";
 import { isErrnoException, pathState } from "../core/filesystem.js";
 import type { GitRunner } from "../core/git.js";
 import { replacePatchworksConfig, writePatchworksConfig } from "./config.js";
-import type { readPatchworksConfig } from "./config.js";
+import type { PatchworksConfigFile } from "./config.js";
 import { applyPatch, assertSafeAncestors, preparePatchPaths, resolveSafePath } from "./patch.js";
 import type { PatchApplicationResult, PatchRecovery, PreparedPatchPath } from "./patch.js";
+import type { UpdatePatch } from "./plan.js";
 
 const LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
-
-type ConfigFile = Awaited<ReturnType<typeof readPatchworksConfig>>;
-
-type UpdatePatch = {
-  diff: string;
-  gitlinkPaths: ReadonlySet<string>;
-  nextCommit: string;
-  patchPaths: readonly string[];
-};
 
 async function acquireRunLock(
   workspace: string,
@@ -79,7 +71,7 @@ export async function beginUpdateTransaction(workspace: string, gitRunner: GitRu
   let temporaryDirectory: string | undefined;
   let preparedPaths: PreparedPatchPath[] = [];
   const patchRecovery: PatchRecovery = { artifactFiles: [], artifactDirectories: [] };
-  let configToRestore: ConfigFile | undefined;
+  let configToRestore: PatchworksConfigFile | undefined;
   const failures: string[] = [];
 
   async function release(): Promise<string[]> {
@@ -120,7 +112,7 @@ export async function beginUpdateTransaction(workspace: string, gitRunner: GitRu
       );
       return applyPatch(workspace, patchFile, nextCommit, preparedPaths, gitRunner, patchRecovery);
     },
-    async recordConfig(configFile: ConfigFile, nextCommit: string): Promise<void> {
+    async recordConfig(configFile: PatchworksConfigFile, nextCommit: string): Promise<void> {
       await writePatchworksConfig(
         configFile.path,
         { ...configFile.config, commit: nextCommit },

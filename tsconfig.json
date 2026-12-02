@@ -5,7 +5,7 @@
     "declarationMap": false,
     "isolatedDeclarations": false,
     "noEmit": true,
-    "types": ["bun", "node", "vitest/globals"],
+    "types": ["bun", "node"],
     "allowJs": true,
     "checkJs": true
   },

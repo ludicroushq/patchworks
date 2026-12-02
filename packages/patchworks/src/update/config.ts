@@ -17,6 +17,13 @@ export type PatchworksConfig = {
   [key: string]: unknown;
 };
 
+export type PatchworksConfigFile = {
+  config: PatchworksConfig;
+  path: string;
+  mode: number;
+  contents: Buffer;
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -97,9 +104,7 @@ export function parsePatchworksConfig(raw: string): PatchworksConfig {
   return value;
 }
 
-export async function readPatchworksConfig(
-  workspace: string,
-): Promise<{ config: PatchworksConfig; path: string; mode: number; contents: Buffer }> {
+export async function readPatchworksConfig(workspace: string): Promise<PatchworksConfigFile> {
   const configPath = path.join(workspace, ".patchworks.json");
   let fileStat;
   try {

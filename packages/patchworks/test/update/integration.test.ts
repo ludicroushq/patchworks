@@ -172,6 +172,29 @@ describe("Patchworks update integration", () => {
     ).toBe("");
   });
 
+  it("updates a legacy config without adding a branch or dropping unknown fields", async () => {
+    const { firstCommit, project, template } = await fixture();
+    const configPath = path.join(project, ".patchworks.json");
+    const config = {
+      commit: firstCommit.toUpperCase(),
+      template: { repository: "../template", custom: "keep" },
+      custom: { source: "legacy" },
+    };
+    await writeFile(configPath, JSON.stringify(config));
+    await commitAll(project, "Use legacy tracking config");
+    await writeFile(path.join(template, "hello.txt"), "version two\n");
+    const nextCommit = await commitAll(template, "template: version two");
+
+    const result = await runPatchworksUpdate({ workspace: project });
+
+    expect(result).toMatchObject({ status: "updated", currentCommit: firstCommit, nextCommit });
+    expect(result.prBody).toContain("(branch `main`)");
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({
+      ...config,
+      commit: nextCommit,
+    });
+  });
+
   it("rolls back and reapplies exact paths and bytes for unusual filenames", async () => {
     const { project, template } = await fixture();
     const tracked = "-更新 notes\ncontinued.txt";
