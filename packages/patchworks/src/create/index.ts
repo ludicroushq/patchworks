@@ -1,7 +1,5 @@
-import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import {
-  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -15,6 +13,8 @@ import {
 import path from "node:path";
 
 import { version } from "../../package.json";
+import { isErrnoException, pathState } from "../core/fs.js";
+import { runGitProcess } from "../core/git.js";
 
 const CONFIG_PATH = ".patchworks.json";
 const WORKFLOW_PATH = ".github/workflows/patchworks.yaml";
@@ -30,8 +30,6 @@ type GitOptions = {
   cwd: string;
   env?: NodeJS.ProcessEnv;
 };
-
-type PathState = Awaited<ReturnType<typeof lstat>> | null;
 
 type GitIdentity = {
   email: string;
@@ -68,55 +66,19 @@ class GitCommandError extends Error {
   }
 }
 
-function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && "code" in error;
-}
-
 function hasControlCharacters(value: string): boolean {
-  return [...value].some((character) => {
+  return Array.from(value).some((character) => {
     const codePoint = character.codePointAt(0) ?? 0;
     return codePoint < 32 || codePoint === 127;
   });
 }
 
-async function pathState(filePath: string): Promise<PathState> {
-  try {
-    return await lstat(filePath);
-  } catch (error) {
-    if (isErrnoException(error) && error.code === "ENOENT") {
-      return null;
-    }
-    throw error;
-  }
-}
-
 async function runGit(args: string[], options: GitOptions): Promise<string> {
-  return await new Promise((resolve, reject) => {
-    const child = spawn("git", args, {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    child.once("error", reject);
-    child.once("close", (code) => {
-      if (code === 0) {
-        resolve(stdout.trimEnd());
-        return;
-      }
-      reject(new GitCommandError(args, code, stderr));
-    });
-  });
+  const { stdout, stderr, code } = await runGitProcess(args, options);
+  if (code !== 0) {
+    throw new GitCommandError(args, code, stderr);
+  }
+  return stdout.trimEnd();
 }
 
 function githubActionsIdentity(
@@ -571,6 +533,95 @@ async function promoteRepository(
   await rename(stagingDirectory, destination);
 }
 
+async function commitTemplateSnapshot(
+  stagingDirectory: string,
+  commitEnv: NodeJS.ProcessEnv,
+): Promise<{ initialCommit: string; templateCommit: string }> {
+  const templateCommit = await runGit(["rev-parse", "HEAD"], {
+    cwd: stagingDirectory,
+    env: commitEnv,
+  });
+  const templateTree = await runGit(["rev-parse", `${templateCommit}^{tree}`], {
+    cwd: stagingDirectory,
+    env: commitEnv,
+  });
+  await assertControlPathsAvailable(stagingDirectory, commitEnv);
+
+  const initialCommit = await runGit(
+    ["commit-tree", templateTree, "-m", "Initial commit"],
+    { cwd: stagingDirectory, env: commitEnv },
+  );
+  await runGit(["reset", "--hard", initialCommit], {
+    cwd: stagingDirectory,
+    env: commitEnv,
+  });
+  await runGit(["remote", "remove", "origin"], {
+    cwd: stagingDirectory,
+    env: commitEnv,
+  });
+  await unlink(path.join(stagingDirectory, ".git", "shallow")).catch(
+    (error: unknown) => {
+      if (!isErrnoException(error) || error.code !== "ENOENT") {
+        throw error;
+      }
+    },
+  );
+
+  return { initialCommit, templateCommit };
+}
+
+async function commitControlFiles(
+  stagingDirectory: string,
+  templateRepository: string,
+  branch: string,
+  templateCommit: string,
+  initialCommit: string,
+  commitEnv: NodeJS.ProcessEnv,
+): Promise<void> {
+  const config = {
+    version,
+    template: {
+      repository: templateRepository,
+      branch,
+    },
+    commit: templateCommit,
+  };
+  await writeNewFile(
+    path.join(stagingDirectory, CONFIG_PATH),
+    `${JSON.stringify(config, null, 2)}\n`,
+  );
+  await ensureRealDirectory(path.join(stagingDirectory, ".github"));
+  await ensureRealDirectory(
+    path.join(stagingDirectory, ".github", "workflows"),
+  );
+  await writeNewFile(
+    path.join(stagingDirectory, WORKFLOW_PATH),
+    buildPatchworksWorkflow(version),
+  );
+
+  await addControlBlob(stagingDirectory, CONFIG_PATH, commitEnv);
+  await addControlBlob(stagingDirectory, WORKFLOW_PATH, commitEnv);
+  const configuredTree = await runGit(["write-tree"], {
+    cwd: stagingDirectory,
+    env: commitEnv,
+  });
+  const configuredCommit = await runGit(
+    [
+      "commit-tree",
+      configuredTree,
+      "-p",
+      initialCommit,
+      "-m",
+      "Configure Patchworks",
+    ],
+    { cwd: stagingDirectory, env: commitEnv },
+  );
+  await runGit(["reset", "--hard", configuredCommit], {
+    cwd: stagingDirectory,
+    env: commitEnv,
+  });
+}
+
 export async function createRepository(
   options: CreateRepositoryOptions,
 ): Promise<CreateRepositoryResult> {
@@ -627,7 +678,6 @@ export async function createRepository(
   const stagingDirectory = await mkdtemp(
     path.join(parentDirectory, ".patchworks-create-"),
   );
-  let promoted = false;
 
   try {
     options.onProgress?.(
@@ -649,78 +699,18 @@ export async function createRepository(
       { cwd: parentDirectory, env },
     );
 
-    const templateCommit = await runGit(["rev-parse", "HEAD"], {
-      cwd: stagingDirectory,
-      env: commitEnv,
-    });
-    const templateTree = await runGit(["rev-parse", "HEAD^{tree}"], {
-      cwd: stagingDirectory,
-      env: commitEnv,
-    });
-    await assertControlPathsAvailable(stagingDirectory, commitEnv);
-
-    const initialCommit = await runGit(
-      ["commit-tree", templateTree, "-m", "Initial commit"],
-      { cwd: stagingDirectory, env: commitEnv },
+    const { initialCommit, templateCommit } = await commitTemplateSnapshot(
+      stagingDirectory,
+      commitEnv,
     );
-    await runGit(["reset", "--hard", initialCommit], {
-      cwd: stagingDirectory,
-      env: commitEnv,
-    });
-    await runGit(["remote", "remove", "origin"], {
-      cwd: stagingDirectory,
-      env: commitEnv,
-    });
-    await unlink(path.join(stagingDirectory, ".git", "shallow")).catch(
-      (error: unknown) => {
-        if (!isErrnoException(error) || error.code !== "ENOENT") {
-          throw error;
-        }
-      },
+    await commitControlFiles(
+      stagingDirectory,
+      repository,
+      branch,
+      templateCommit,
+      initialCommit,
+      commitEnv,
     );
-
-    const config = {
-      version,
-      template: {
-        repository,
-        branch,
-      },
-      commit: templateCommit,
-    };
-    await writeNewFile(
-      path.join(stagingDirectory, CONFIG_PATH),
-      `${JSON.stringify(config, null, 2)}\n`,
-    );
-    await ensureRealDirectory(path.join(stagingDirectory, ".github"));
-    await ensureRealDirectory(
-      path.join(stagingDirectory, ".github", "workflows"),
-    );
-    await writeNewFile(
-      path.join(stagingDirectory, WORKFLOW_PATH),
-      buildPatchworksWorkflow(version),
-    );
-
-    await addControlBlob(stagingDirectory, CONFIG_PATH, commitEnv);
-    await addControlBlob(stagingDirectory, WORKFLOW_PATH, commitEnv);
-    const configuredTree = await runGit(["write-tree"], {
-      cwd: stagingDirectory,
-      env: commitEnv,
-    });
-    const configuredCommit = await runGit(
-      [
-        "commit-tree",
-        configuredTree,
-        "-p",
-        initialCommit,
-        "-m",
-        "Configure Patchworks",
-      ],
-      { cwd: stagingDirectory, env: commitEnv },
-    );
-    await runGit(["reset", "--hard", configuredCommit], {
-      cwd: stagingDirectory,
-      env: commitEnv,
-    });
     await runGit(["reflog", "expire", "--expire=now", "--all"], {
       cwd: stagingDirectory,
       env: commitEnv,
@@ -735,7 +725,6 @@ export async function createRepository(
       destination,
       destinationExisted,
     );
-    promoted = true;
 
     return {
       branch,
@@ -743,9 +732,18 @@ export async function createRepository(
       initialCommit,
       templateCommit,
     };
-  } finally {
-    if (!promoted) {
+  } catch (error) {
+    try {
       await rm(stagingDirectory, { force: true, recursive: true });
+    } catch (cleanupError) {
+      const original = error instanceof Error ? error.message : String(error);
+      const cleanup =
+        cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+      throw new Error(
+        `${original}\n\nPatchworks also failed to remove the temporary repository:\n${cleanup}`,
+        { cause: error },
+      );
     }
+    throw error;
   }
 }

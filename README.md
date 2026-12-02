@@ -148,11 +148,13 @@ See the full guides at [patchworks.dev](https://patchworks.dev).
 
 ## Development
 
-This repository is a Bun and Turborepo monorepo:
+The CLI and docs are Bun workspaces. Use mise to install the versions pinned for development and CI.
 
 ```bash
-bun install
-bun run check
+mise trust .mise.toml
+mise install
+mise exec -- bun install --frozen-lockfile
+mise exec -- bun run check
 ```
 
 The published CLI lives in `packages/patchworks`, the documentation site lives

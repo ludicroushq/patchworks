@@ -1,6 +1,6 @@
 [tools]
-bun = "1.3.14"
-node = "24"
+bun = "1.4.4"
+node = "24.22.2"
 
 [env]
 _.file = [".env", ".env.local"]

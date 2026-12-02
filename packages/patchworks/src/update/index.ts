@@ -19,6 +19,7 @@ import {
 } from "../core/git.js";
 import {
   readPatchworksConfig,
+  replacePatchworksConfig,
   writePatchworksConfig,
 } from "./config.js";
 import {
@@ -30,14 +31,15 @@ import {
   applyPatch,
   preparePatchPaths,
   type PatchApplicationResult,
+  type PatchRecovery,
   type PreparedPatchPath,
 } from "./patch.js";
+import { attemptCleanup, rollbackPatch } from "./recovery.js";
 import {
   describeWorkingTree,
   isWorkingTreeDirty,
   listChangedFiles,
   listStagedFiles,
-  rollbackWorkingTree,
 } from "./status.js";
 
 export type { CommandResult, GitRunner } from "../core/git.js";
@@ -307,288 +309,330 @@ function gitlinkPathsFromRawDiff(output: string): Set<string> {
   return gitlinks;
 }
 
+type UpdatePlan = {
+  configFile: Awaited<ReturnType<typeof readPatchworksConfig>>;
+  currentCommit: string;
+  nextCommit: string;
+  rebased: boolean;
+  metadata: Awaited<ReturnType<typeof commitMessage>>;
+  diff: string;
+  patchPaths: string[];
+  gitlinkPaths: Set<string>;
+};
+
+async function planUpdate(
+  workspace: string,
+  gitRunner: GitRunner,
+  allowRebase: boolean,
+  temporaryRefs: string[],
+): Promise<UpdatePlan | { currentCommit: string }> {
+  console.log(`Running Patchworks update from ${workspace}`);
+  const configFile = await readPatchworksConfig(workspace);
+  const config = configFile.config;
+  const templateBranch = config.template.branch ?? "main";
+  const templateRepo = config.template.repository;
+  const currentCommit = config.commit.toLowerCase();
+  await validateBranch(templateBranch, gitRunner);
+
+  if (await isWorkingTreeDirty(gitRunner)) {
+    const detail = await describeWorkingTree(gitRunner);
+    throw new Error(
+      `Working tree is not clean before running Patchworks update. Commit, stash, or remove pending changes first.${detail ? `\n\nDirty files:\n${detail}` : ""}`,
+    );
+  }
+
+  console.log(
+    `Template repository: ${templateRepo} (branch ${JSON.stringify(templateBranch)})`,
+  );
+  console.log(`Current template commit: ${currentCommit.slice(0, 12)}`);
+  console.log("Fetching template history...");
+
+  const refSuffix = `${process.pid}-${randomUUID()}`;
+  const templateRef = `refs/patchworks/template-${refSuffix}`;
+  temporaryRefs.push(templateRef);
+  const fetchResult = await fetchRef(
+    gitRunner,
+    templateRepo,
+    `refs/heads/${templateBranch}`,
+    templateRef,
+  );
+  if (fetchResult.code !== 0) {
+    const detail = fetchResult.stderr.trim() || fetchResult.stdout.trim();
+    throw new Error(
+      `Unable to fetch template branch ${JSON.stringify(templateBranch)} from ${templateRepo}.${detail ? `\n${detail}` : ""}`,
+    );
+  }
+
+  const tip = (await gitRunner(["rev-parse", templateRef])).stdout.trim();
+  let currentExists = await hasCommit(gitRunner, currentCommit);
+  if (!currentExists && allowRebase) {
+    const currentRef = `refs/patchworks/current-${refSuffix}`;
+    temporaryRefs.push(currentRef);
+    const currentFetch = await fetchRef(
+      gitRunner,
+      templateRepo,
+      currentCommit,
+      currentRef,
+    );
+    currentExists = currentFetch.code === 0;
+  }
+  if (!currentExists) {
+    throw new Error(
+      `Tracked template commit ${currentCommit} is unavailable. The template may have rewritten or pruned its history; restore that object or migrate .patchworks.json deliberately before retrying.`,
+    );
+  }
+
+  if (currentCommit === tip) {
+    console.log("Repository already matches the latest template commit.");
+    return { currentCommit };
+  }
+
+  const history = (
+    await gitRunner(["rev-list", "--first-parent", templateRef])
+  ).stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const currentIndex = history.indexOf(currentCommit);
+  const rebased = currentIndex < 0;
+  if (rebased && !allowRebase) {
+    throw new Error(
+      `Tracked template commit ${currentCommit} is not on the first-parent history of ${templateBranch}. The branch may have been rewritten or the commit may come from a merged side branch. Review the new history, then rerun with --rebase to apply the aggregate old-to-new template diff explicitly.`,
+    );
+  }
+
+  const nextCommit = rebased ? tip : history[currentIndex - 1];
+  if (!nextCommit) {
+    throw new Error(
+      `Unable to determine the next first-parent template commit after ${currentCommit}`,
+    );
+  }
+  console.log(
+    `${rebased ? "Rebasing template history" : "Next template commit"}: ${currentCommit.slice(0, 12)} -> ${nextCommit.slice(0, 12)}`,
+  );
+
+  const metadata = await commitMessage(gitRunner, nextCommit);
+  const pathspec = ["--", ".", ":(exclude).patchworks.json"];
+  const [diff, patchPathResult, rawDiff] = await Promise.all([
+    gitRunner(
+      [
+        "diff",
+        "--binary",
+        "--full-index",
+        "--find-renames",
+        currentCommit,
+        nextCommit,
+        ...pathspec,
+      ],
+      { maxOutputBytes: PATCH_MAX_OUTPUT_BYTES },
+    ),
+    gitRunner([
+      "diff",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      currentCommit,
+      nextCommit,
+      ...pathspec,
+    ]),
+    gitRunner([
+      "diff",
+      "--raw",
+      "--no-renames",
+      "-z",
+      currentCommit,
+      nextCommit,
+      ...pathspec,
+    ]),
+  ]);
+
+  return {
+    configFile,
+    currentCommit,
+    nextCommit,
+    rebased,
+    metadata,
+    diff: diff.stdout,
+    patchPaths: patchPathResult.stdout.split("\0").filter(Boolean),
+    gitlinkPaths: gitlinkPathsFromRawDiff(rawDiff.stdout),
+  };
+}
+
+async function describePreparedUpdate(
+  plan: UpdatePlan,
+  patchResult: PatchApplicationResult,
+  gitRunner: GitRunner,
+): Promise<PatchworksResult> {
+  const { configFile, currentCommit, nextCommit, rebased, metadata } = plan;
+  const templateRepo = configFile.config.template.repository;
+  const templateBranch = configFile.config.template.branch ?? "main";
+  const changedFiles = await listChangedFiles(gitRunner);
+  const stagedFiles = await listStagedFiles(gitRunner);
+  const rejectFiles = [
+    ...new Set([
+      ...changedFiles.filter(
+        (file) =>
+          file.endsWith(".rej") || file.startsWith(".patchworks-rejects/"),
+      ),
+      ...patchResult.rejectArtifacts,
+    ]),
+  ].sort((left, right) => left.localeCompare(right));
+  const hadConflicts = patchResult.hadConflicts || rejectFiles.length > 0;
+  const workflowChanges = changedFiles.some((file) =>
+    file.startsWith(".github/workflows/"),
+  );
+  const shortCurrent = currentCommit.slice(0, 7);
+  const shortNext = nextCommit.slice(0, 7);
+  const commitSummary = rebased
+    ? `Patchworks: rebase ${shortCurrent} -> ${shortNext}`
+    : `Patchworks: sync ${shortCurrent} -> ${shortNext}`;
+  const prTitle = rebased
+    ? `Patchworks rebase: ${shortNext}`
+    : `Patchworks update: ${shortNext}`;
+  const warnings = [
+    patchResult.alreadyApplied
+      ? "The template diff was already present; only the tracking commit changed."
+      : undefined,
+    stagedFiles.length > 0
+      ? `Gitlink changes must remain staged; review them with git diff --cached: ${stagedFiles.join(", ")}`
+      : undefined,
+    patchResult.diagnostic
+      ? `Git reported rejected hunks. Review ${patchResult.conflictArtifact ?? "the reject artifacts"}.`
+      : undefined,
+  ].filter((warning): warning is string => Boolean(warning));
+  const prBody = buildPullRequestBody({
+    templateRepo,
+    templateBranch,
+    currentCommit,
+    nextCommit,
+    commitSubject: metadata.subject,
+    commitBody: metadata.body,
+    compareUrl: toCompareUrl(templateRepo, currentCommit, nextCommit),
+    commitUrl: toCommitUrl(templateRepo, nextCommit),
+    rejectFiles,
+    rebased,
+  });
+
+  console.log(
+    hadConflicts
+      ? "Patchworks prepared the update with conflicts that require review."
+      : "Patchworks update prepared successfully.",
+  );
+  return {
+    status: hadConflicts ? "conflicts" : "updated",
+    hasChanges: changedFiles.length > 0,
+    hadConflicts,
+    rebased,
+    workflowChanges,
+    changedFiles,
+    stagedFiles,
+    commitMessage: commitSummary,
+    prTitle,
+    prBody,
+    rejectFiles,
+    currentCommit,
+    nextCommit,
+    warnings,
+  };
+}
+
 export async function runPatchworksUpdate(
   options: PatchworksRunOptions = {},
 ): Promise<PatchworksResult> {
-  const root = await repositoryRoot(
+  const { workspace, gitRunner } = await repositoryRoot(
     initialWorkspace(options.workspace),
     options.gitRunner,
   );
-  const { workspace, gitRunner } = root;
   const releaseLock = await acquireRunLock(workspace, gitRunner);
   const temporaryRefs: string[] = [];
   let temporaryDirectory: string | undefined;
-  let worktreeMutated = false;
-  let preparedPatchPaths: PreparedPatchPath[] = [];
-  let attemptedCommit: string | undefined;
+  let preparedPaths: PreparedPatchPath[] = [];
+  const patchRecovery: PatchRecovery = { artifactFiles: [], artifactDirectories: [] };
+  let configToRestore: UpdatePlan["configFile"] | undefined;
+  const failures: string[] = [];
 
-  try {
-    console.log(`Running Patchworks update from ${workspace}`);
-    const configFile = await readPatchworksConfig(workspace);
-    const config = configFile.config;
-    const templateBranch = config.template.branch ?? "main";
-    const templateRepo = config.template.repository;
-    const currentCommit = config.commit.toLowerCase();
-    await validateBranch(templateBranch, gitRunner);
-
-    if (await isWorkingTreeDirty(gitRunner)) {
-      const detail = await describeWorkingTree(gitRunner);
-      throw new Error(
-        `Working tree is not clean before running Patchworks update. Commit, stash, or remove pending changes first.${detail ? `\n\nDirty files:\n${detail}` : ""}`,
-      );
-    }
-
-    console.log(
-      `Template repository: ${templateRepo} (branch ${JSON.stringify(templateBranch)})`,
-    );
-    console.log(`Current template commit: ${currentCommit.slice(0, 12)}`);
-    console.log("Fetching template history...");
-
-    const refSuffix = `${process.pid}-${randomUUID()}`;
-    const templateRef = `refs/patchworks/template-${refSuffix}`;
-    temporaryRefs.push(templateRef);
-    const fetchResult = await fetchRef(
-      gitRunner,
-      templateRepo,
-      `refs/heads/${templateBranch}`,
-      templateRef,
-    );
-    if (fetchResult.code !== 0) {
-      const detail = fetchResult.stderr.trim() || fetchResult.stdout.trim();
-      throw new Error(
-        `Unable to fetch template branch ${JSON.stringify(templateBranch)} from ${templateRepo}.${detail ? `\n${detail}` : ""}`,
-      );
-    }
-
-    const tip = (await gitRunner(["rev-parse", templateRef])).stdout.trim();
-    let currentExists = await hasCommit(gitRunner, currentCommit);
-    if (!currentExists && options.rebase) {
-      const currentRef = `refs/patchworks/current-${refSuffix}`;
-      temporaryRefs.push(currentRef);
-      const currentFetch = await fetchRef(
-        gitRunner,
-        templateRepo,
-        currentCommit,
-        currentRef,
-      );
-      currentExists = currentFetch.code === 0;
-    }
-    if (!currentExists) {
-      throw new Error(
-        `Tracked template commit ${currentCommit} is unavailable. The template may have rewritten or pruned its history; restore that object or migrate .patchworks.json deliberately before retrying.`,
-      );
-    }
-
-    if (currentCommit === tip) {
-      console.log("Repository already matches the latest template commit.");
-      return emptyResult(currentCommit);
-    }
-
-    const history = (
-      await gitRunner(["rev-list", "--first-parent", templateRef])
-    ).stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean);
-    const currentIndex = history.indexOf(currentCommit);
-    const rebased = currentIndex < 0;
-    if (rebased && !options.rebase) {
-      throw new Error(
-        `Tracked template commit ${currentCommit} is not on the first-parent history of ${templateBranch}. The branch may have been rewritten or the commit may come from a merged side branch. Review the new history, then rerun with --rebase to apply the aggregate old-to-new template diff explicitly.`,
-      );
-    }
-
-    const nextCommit = rebased ? tip : history[currentIndex - 1];
-    if (!nextCommit) {
-      throw new Error(
-        `Unable to determine the next first-parent template commit after ${currentCommit}`,
-      );
-    }
-    console.log(
-      `${rebased ? "Rebasing template history" : "Next template commit"}: ${currentCommit.slice(0, 12)} -> ${nextCommit.slice(0, 12)}`,
-    );
-
-    const metadata = await commitMessage(gitRunner, nextCommit);
-    const pathspec = ["--", ".", ":(exclude).patchworks.json"];
-    const [diff, patchPathResult, rawDiff] = await Promise.all([
-      gitRunner(
-        [
-          "diff",
-          "--binary",
-          "--full-index",
-          "--find-renames",
-          currentCommit,
-          nextCommit,
-          ...pathspec,
-        ],
-        { maxOutputBytes: PATCH_MAX_OUTPUT_BYTES },
-      ),
-      gitRunner([
-        "diff",
-        "--name-only",
-        "--no-renames",
-        "-z",
-        currentCommit,
-        nextCommit,
-        ...pathspec,
-      ]),
-      gitRunner([
-        "diff",
-        "--raw",
-        "--no-renames",
-        "-z",
-        currentCommit,
-        nextCommit,
-        ...pathspec,
-      ]),
-    ]);
-
-    let patchResult: PatchApplicationResult = {
-      alreadyApplied: false,
-      hadConflicts: false,
-      rejectArtifacts: [],
-      stagedPaths: [],
-    };
-    if (diff.stdout.length > 0) {
-      temporaryDirectory = await mkdtemp(path.join(tmpdir(), "patchworks-"));
-      const patchFile = path.join(temporaryDirectory, `${nextCommit}.patch`);
-      await writeFile(patchFile, diff.stdout, { encoding: "utf8", flag: "wx" });
-      const patchPaths = patchPathResult.stdout.split("\0").filter(Boolean);
-      preparedPatchPaths = await preparePatchPaths(
-        workspace,
-        patchPaths,
-        nextCommit,
-        gitRunner,
-        gitlinkPathsFromRawDiff(rawDiff.stdout),
-      );
-      attemptedCommit = nextCommit;
-      worktreeMutated = true;
-      patchResult = await applyPatch(
-        workspace,
-        patchFile,
-        nextCommit,
-        preparedPatchPaths,
-        gitRunner,
-      );
-    }
-
-    worktreeMutated = true;
-    await writePatchworksConfig(
-      configFile.path,
-      { ...config, commit: nextCommit },
-      configFile.mode,
-    );
-
-    const changedFiles = await listChangedFiles(gitRunner);
-    const stagedFiles = await listStagedFiles(gitRunner);
-    const rejectFiles = [
-      ...new Set([
-        ...changedFiles.filter(
-          (file) =>
-            file.endsWith(".rej") || file.startsWith(".patchworks-rejects/"),
-        ),
-        ...patchResult.rejectArtifacts,
-      ]),
-    ].sort((left, right) => left.localeCompare(right));
-    const hadConflicts = patchResult.hadConflicts || rejectFiles.length > 0;
-    const workflowChanges = changedFiles.some((file) =>
-      file.startsWith(".github/workflows/"),
-    );
-    const shortCurrent = currentCommit.slice(0, 7);
-    const shortNext = nextCommit.slice(0, 7);
-    const commitSummary = rebased
-      ? `Patchworks: rebase ${shortCurrent} -> ${shortNext}`
-      : `Patchworks: sync ${shortCurrent} -> ${shortNext}`;
-    const prTitle = rebased
-      ? `Patchworks rebase: ${shortNext}`
-      : `Patchworks update: ${shortNext}`;
-    const warnings = [
-      patchResult.alreadyApplied
-        ? "The template diff was already present; only the tracking commit changed."
-        : undefined,
-      stagedFiles.length > 0
-        ? `Gitlink changes must remain staged; review them with git diff --cached: ${stagedFiles.join(", ")}`
-        : undefined,
-      patchResult.diagnostic
-        ? `Git reported rejected hunks. Review ${patchResult.conflictArtifact ?? "the reject artifacts"}.`
-        : undefined,
-    ].filter((warning): warning is string => Boolean(warning));
-    const prBody = buildPullRequestBody({
-      templateRepo,
-      templateBranch,
-      currentCommit,
-      nextCommit,
-      commitSubject: metadata.subject,
-      commitBody: metadata.body,
-      compareUrl: toCompareUrl(templateRepo, currentCommit, nextCommit),
-      commitUrl: toCommitUrl(templateRepo, nextCommit),
-      rejectFiles,
-      rebased,
-    });
-
-    console.log(
-      hadConflicts
-        ? "Patchworks prepared the update with conflicts that require review."
-        : "Patchworks update prepared successfully.",
-    );
-    return {
-      status: hadConflicts ? "conflicts" : "updated",
-      hasChanges: changedFiles.length > 0,
-      hadConflicts,
-      rebased,
-      workflowChanges,
-      changedFiles,
-      stagedFiles,
-      commitMessage: commitSummary,
-      prTitle,
-      prBody,
-      rejectFiles,
-      currentCommit,
-      nextCommit,
-      warnings,
-    };
-  } catch (error) {
-    if (worktreeMutated) {
-      try {
-        await rollbackWorkingTree(gitRunner);
-        for (const prepared of preparedPatchPaths) {
-          await rm(`${path.join(workspace, prepared.path)}.rej`, {
-            force: true,
-          });
-          if (!prepared.wasTracked) {
-            await rm(path.join(workspace, prepared.path), {
-              force: true,
-              recursive: true,
-            });
-          }
-        }
-        if (attemptedCommit) {
-          await rm(
-            path.join(workspace, ".patchworks-rejects", attemptedCommit),
-            { force: true, recursive: true },
-          );
-        }
-      } catch (rollbackError) {
-        const original = error instanceof Error ? error.message : String(error);
-        const rollback =
-          rollbackError instanceof Error
-            ? rollbackError.message
-            : String(rollbackError);
-        throw new Error(
-          `${original}\n\nPatchworks also failed to restore the initially clean working tree:\n${rollback}`,
-        );
-      }
-    }
-    throw error;
-  } finally {
+  const cleanUp = async () => {
     if (temporaryDirectory) {
-      await rm(temporaryDirectory, { recursive: true, force: true });
+      const directory = temporaryDirectory;
+      await attemptCleanup(failures, "Remove temporary patch directory", () =>
+        rm(directory, { recursive: true, force: true }),
+      );
     }
     for (const reference of temporaryRefs) {
-      await gitRunner(["update-ref", "-d", reference], {
-        allowFailure: true,
-      });
+      await attemptCleanup(failures, `Remove temporary ref ${reference}`, () =>
+        gitRunner(["update-ref", "-d", reference]),
+      );
     }
-    await releaseLock();
+    await attemptCleanup(failures, "Release the update lock", releaseLock);
+  };
+
+  let result: PatchworksResult;
+  try {
+    const plan = await planUpdate(workspace, gitRunner, options.rebase ?? false, temporaryRefs);
+    if ("nextCommit" in plan) {
+      let patchResult: PatchApplicationResult = {
+        alreadyApplied: false,
+        hadConflicts: false,
+        rejectArtifacts: [],
+        stagedPaths: [],
+      };
+      if (plan.diff.length > 0) {
+        temporaryDirectory = await mkdtemp(path.join(tmpdir(), "patchworks-"));
+        const patchFile = path.join(temporaryDirectory, `${plan.nextCommit}.patch`);
+        await writeFile(patchFile, plan.diff, { encoding: "utf8", flag: "wx" });
+        preparedPaths = await preparePatchPaths(
+          workspace,
+          plan.patchPaths,
+          plan.nextCommit,
+          gitRunner,
+          plan.gitlinkPaths,
+        );
+        patchResult = await applyPatch(
+          workspace,
+          patchFile,
+          plan.nextCommit,
+          preparedPaths,
+          gitRunner,
+          patchRecovery,
+        );
+      }
+
+      const { configFile, nextCommit } = plan;
+      await writePatchworksConfig(
+        configFile.path,
+        { ...configFile.config, commit: nextCommit },
+        configFile.mode,
+      );
+      configToRestore = configFile;
+      result = await describePreparedUpdate(plan, patchResult, gitRunner);
+    } else {
+      result = emptyResult(plan.currentCommit);
+    }
+  } catch (error) {
+    try {
+      if (configToRestore) {
+        const { path: configPath, contents, mode } = configToRestore;
+        await attemptCleanup(failures, "Restore .patchworks.json", () =>
+          replacePatchworksConfig(configPath, contents, mode),
+        );
+      }
+      await attemptCleanup(failures, "Restore patch paths", () =>
+        rollbackPatch(workspace, preparedPaths, patchRecovery, gitRunner, failures),
+      );
+    } finally {
+      await cleanUp();
+    }
+    if (failures.length > 0) {
+      const original = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `${original}\n\nPatchworks recovery or cleanup also failed:\n${failures.join("\n")}`,
+        { cause: error },
+      );
+    }
+    throw error;
   }
+
+  await cleanUp();
+  result.warnings.push(...failures);
+  return result;
 }

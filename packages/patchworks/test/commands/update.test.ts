@@ -1,4 +1,3 @@
-/* eslint-disable import-x/first */
 import { promises as fs } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 

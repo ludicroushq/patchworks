@@ -63,8 +63,8 @@ describe("patch path safety", () => {
     await writeFile(path.join(workspace, "tracked.txt"), "value\n");
     const runner = vi
       .fn<GitRunner>()
-      .mockResolvedValueOnce(result(0))
-      .mockResolvedValueOnce(result(1));
+      .mockResolvedValueOnce(result(0, "tracked.txt\0"))
+      .mockResolvedValueOnce(result(0));
     await expect(
       preparePatchPaths(
         workspace,

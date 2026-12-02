@@ -12,16 +12,43 @@ import { spawnSync } from "node:child_process";
 const WORKFLOW_PREFIX = ".github/workflows/";
 const NPM_REGISTRY = "https://registry.npmjs.org/";
 const MAX_CONFIG_BYTES = 1024 * 1024;
+const HISTORY_PAGE_SIZE = 100;
+const MAX_HISTORY_PAGES = 10;
+const API_TIMEOUT_MS = 10_000;
+const MAX_API_ATTEMPTS = 3;
+const API_RETRY_DELAY_MS = 250;
+const MAX_RETRY_AFTER_MS = 2_000;
+const ORPHAN_BRANCH_RECOVERY =
+  "Review the branch's commits. If they contain the intended update, open a pull request manually from that branch into the configured base branch. " +
+  "Otherwise, preserve any needed commits before renaming or deleting the branch and rerunning Patchworks.";
 
+/**
+ * @typedef {object} PublishContext
+ * @property {string} apiUrl
+ * @property {string} branch
+ * @property {typeof fetch} [fetchImpl]
+ * @property {string} repository
+ * @property {string} token
+ */
+
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** @param {string} body */
 function cleanApiErrorBody(body) {
   try {
-    const parsed = JSON.parse(body);
-    return typeof parsed.message === "string" ? parsed.message : "unknown error";
+    const parsed = /** @type {unknown} */ (JSON.parse(body));
+    return isObject(parsed) && typeof parsed.message === "string"
+      ? parsed.message
+      : "unknown error";
   } catch {
     return "unknown error";
   }
 }
 
+/** @param {unknown} value */
 function escapeAnnotation(value) {
   return String(value)
     .replaceAll("%", "%25")
@@ -31,18 +58,22 @@ function escapeAnnotation(value) {
     .replaceAll(",", "%2C");
 }
 
+/** @param {string} file */
 function displayPath(file) {
   return JSON.stringify(String(file)).slice(1, -1).replaceAll("`", "\\`");
 }
 
+/** @param {string} repository */
 function normalizeRepository(repository) {
   const match = /^([^/\s]+)\/([^/\s]+)$/.exec(repository);
-  if (!match) {
+  const [, owner, name] = match ?? [];
+  if (!owner || !name) {
     throw new Error(`Invalid GitHub repository identifier: ${repository}`);
   }
-  return { owner: match[1], name: match[2] };
+  return { owner, name };
 }
 
+/** @param {string} apiUrl @param {string} relativePath */
 function apiEndpoint(apiUrl, relativePath) {
   const base = new URL(apiUrl);
   base.pathname = `${base.pathname.replace(/\/+$/, "")}/`;
@@ -51,18 +82,17 @@ function apiEndpoint(apiUrl, relativePath) {
   return new URL(relativePath.replace(/^\/+/, ""), base);
 }
 
-function apiErrorStatus(error) {
-  return error && typeof error === "object" ? error.status : undefined;
-}
-
+/** @param {string} value */
 function encodePath(value) {
   return value.split("/").map(encodeURIComponent).join("/");
 }
 
+/** @param {boolean} customToken */
 function permissionCheck(customToken) {
   return customToken ? "custom-token" : "not-verifiable";
 }
 
+/** @param {string} message @param {boolean} customToken */
 function blockedPreflight(message, customToken) {
   return {
     blocked: true,
@@ -84,44 +114,58 @@ function defaultTokenWarning() {
   );
 }
 
-function branchSha(value) {
-  const sha = value?.object?.sha;
-  return typeof sha === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(sha)
-    ? sha.toLowerCase()
-    : null;
+/** @param {unknown} value @returns {value is string} */
+function isCommitSha(value) {
+  return typeof value === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(value);
 }
 
+/** @param {unknown[]} pulls */
 function newestMergedPullRequest(pulls) {
-  let newest = null;
+  /** @type {Set<string>} */
+  const newestHeads = new Set();
   let newestTime = Number.NEGATIVE_INFINITY;
 
   for (const pull of pulls) {
-    const mergedAt = typeof pull?.merged_at === "string" ? pull.merged_at : "";
-    const headSha = pull?.head?.sha;
-    const mergedTime = Date.parse(mergedAt);
-    if (
-      Number.isFinite(mergedTime) &&
-      typeof headSha === "string" &&
-      /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(headSha) &&
-      mergedTime > newestTime
-    ) {
-      newest = { headSha: headSha.toLowerCase() };
+    if (isObject(pull) && pull.merged_at === null) continue;
+    const mergedTime = isObject(pull) && typeof pull.merged_at === "string"
+      ? Date.parse(pull.merged_at)
+      : Number.NaN;
+    const headSha = isObject(pull) && isObject(pull.head) ? pull.head.sha : null;
+    if (!Number.isFinite(mergedTime) || !isCommitSha(headSha)) {
+      throw new Error("GitHub returned invalid pull-request history");
+    }
+    if (mergedTime > newestTime) {
+      newestHeads.clear();
       newestTime = mergedTime;
     }
+    if (mergedTime === newestTime) newestHeads.add(headSha.toLowerCase());
   }
 
-  return newest;
+  if (newestHeads.size > 1) {
+    throw new Error("Multiple pull requests share the latest merge time with different heads");
+  }
+  return newestHeads.values().next().value ?? null;
 }
 
+/** @param {unknown} value @returns {string[]} */
 function safeJsonArray(value) {
   if (!Array.isArray(value)) return [];
   return value.filter((entry) => typeof entry === "string");
 }
 
+/** @param {Record<string, unknown>} report @param {string} camelCase @param {string} snakeCase */
 function reportValue(report, camelCase, snakeCase) {
   return report[camelCase] ?? report[snakeCase];
 }
 
+/** @param {unknown} value */
+function commitOutput(value) {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+    ? String(value)
+    : "";
+}
+
+/** @param {string} file */
 function isRejectArtifact(file) {
   return (
     file.endsWith(".rej") ||
@@ -129,6 +173,7 @@ function isRejectArtifact(file) {
   );
 }
 
+/** @param {string} output */
 function parseGitStatus(output) {
   const records = output.split("\0");
   const files = [];
@@ -156,6 +201,7 @@ function parseGitStatus(output) {
   return [...new Set(files)].sort();
 }
 
+/** @param {string} body @param {string[]} rejectFiles */
 function replaceRejectSection(body, rejectFiles, hadConflicts = false) {
   const rejects =
     rejectFiles.length === 0
@@ -167,33 +213,136 @@ function replaceRejectSection(body, rejectFiles, hadConflicts = false) {
   const existing = /(^|\n)## Rejects\s*\n[\s\S]*?(?=\n## |$)/;
 
   if (existing.test(body)) {
-    return body.replace(existing, (match, prefix) => `${prefix}${section}`);
+    return body.replace(existing, (_match, prefix) => `${prefix}${section}`);
   }
 
   return `${body.trim()}${body.trim() ? "\n\n" : ""}${section}`;
 }
 
-async function requestJson(url, token, fetchImpl) {
-  const response = await fetchImpl(url, {
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${token}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-    },
-  });
-  const body = await response.text();
-
-  if (!response.ok) {
-    const error = new Error(
-      `GitHub API request failed (${response.status}): ${cleanApiErrorBody(body)}`,
-    );
-    error.status = response.status;
-    throw error;
-  }
-
-  return body ? JSON.parse(body) : null;
+/** @param {string} header */
+function retryAfterMs(header) {
+  if (/^\d+$/.test(header)) return Number(header) * 1_000;
+  const timestamp = Date.parse(header);
+  // Accept canonical HTTP dates without interpreting malformed numbers as dates.
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toUTCString() !== header) return Infinity;
+  return Math.max(0, timestamp - Date.now());
 }
 
+/** @param {URL} url @param {string} token @param {typeof fetch} fetchImpl */
+async function requestJson(url, token, fetchImpl) {
+  for (let attempt = 1; ; attempt += 1) {
+    /** @type {Response | undefined} */
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: "GET",
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+        cache: "no-store",
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      });
+      const body = await response.text();
+      if (!response.ok) {
+        const { status } = response;
+        throw Object.assign(
+          new Error(`GitHub API request failed (${status}): ${cleanApiErrorBody(body)}`),
+          { status },
+        );
+      }
+      return {
+        data: /** @type {unknown} */ (body ? JSON.parse(body) : null),
+        hasNextPage: /;\s*rel="next"/.test(response.headers.get("link") ?? ""),
+      };
+    } catch (error) {
+      if (attempt >= MAX_API_ATTEMPTS) throw error;
+
+      let delay = API_RETRY_DELAY_MS * attempt;
+      if (response && !response.ok) {
+        const { status } = response;
+        if (status !== 429 && (status < 500 || status > 599)) throw error;
+
+        const retryAfter = response.headers.get("retry-after");
+        // GitHub requires a longer cooldown without a retry hint or when the primary limit is exhausted.
+        if (status === 429 && (retryAfter === null || response.headers.get("x-ratelimit-remaining") === "0")) {
+          throw error;
+        }
+        if (retryAfter !== null) delay = retryAfterMs(retryAfter);
+        if (delay > MAX_RETRY_AFTER_MS) {
+          throw new Error(
+            `GitHub API request failed (${status}). Retry-After is invalid or exceeds the ${MAX_RETRY_AFTER_MS / 1_000}-second retry limit. Try again later.`,
+            { cause: error },
+          );
+        }
+      } else if (!(error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError"))) {
+        throw error;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+/** @param {string} apiUrl @param {string} repository @param {string} branch */
+function updateEndpoints(apiUrl, repository, branch) {
+  const { owner, name } = normalizeRepository(repository);
+  const repositoryPath = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  const pullsUrl = apiEndpoint(apiUrl, `${repositoryPath}/pulls`);
+  const openPullsUrl = new URL(pullsUrl);
+  const head = `${owner}:${branch}`;
+  openPullsUrl.searchParams.set("state", "open");
+  openPullsUrl.searchParams.set("head", head);
+  openPullsUrl.searchParams.set("per_page", "1");
+  pullsUrl.searchParams.set("head", head);
+
+  return {
+    pullsUrl,
+    openPullsUrl,
+    branchUrl: apiEndpoint(apiUrl, `${repositoryPath}/git/ref/heads/${encodePath(branch)}`),
+  };
+}
+
+/** @param {URL} url @param {string} token @param {typeof fetch} fetchImpl */
+async function readBranchSnapshot(url, token, fetchImpl) {
+  try {
+    const { data } = await requestJson(url, token, fetchImpl);
+    const sha = isObject(data) && isObject(data.object) ? data.object.sha : null;
+    if (!isCommitSha(sha)) throw new Error("GitHub returned invalid metadata for the branch");
+    return sha.toLowerCase();
+  } catch (error) {
+    if (isObject(error) && error.status === 404) return "absent";
+    throw error;
+  }
+}
+
+/** @param {URL} url @param {string} token @param {typeof fetch} fetchImpl */
+async function latestMergedHead(url, token, fetchImpl) {
+  url.searchParams.set("state", "closed");
+  url.searchParams.set("sort", "created");
+  url.searchParams.set("direction", "asc");
+  url.searchParams.set("per_page", String(HISTORY_PAGE_SIZE));
+
+  /** @type {unknown[]} */
+  const pulls = [];
+  for (let page = 1; page <= MAX_HISTORY_PAGES; page += 1) {
+    // Ordering by creation time keeps edits to closed PRs from moving them between pages.
+    const pageUrl = new URL(url);
+    pageUrl.searchParams.set("page", String(page));
+    const { data, hasNextPage } = await requestJson(pageUrl, token, fetchImpl);
+    if (!Array.isArray(data)) throw new Error("GitHub returned invalid pull-request history");
+    pulls.push(...data);
+    // Probe beyond a full page even if an intermediary stripped the Link header.
+    if (!hasNextPage && data.length < HISTORY_PAGE_SIZE) {
+      return newestMergedPullRequest(pulls);
+    }
+  }
+
+  throw new Error(`Closed pull-request history exceeds the ${MAX_HISTORY_PAGES}-page safety limit`);
+}
+
+/** @param {unknown} value @param {() => string} [uuid] */
 export function createDelimiter(value, uuid = randomUUID) {
   let delimiter;
   do {
@@ -202,6 +351,11 @@ export function createDelimiter(value, uuid = randomUUID) {
   return delimiter;
 }
 
+/**
+ * @param {string | undefined} file
+ * @param {Record<string, string | number | boolean | null | undefined>} entries
+ * @param {() => string} [uuid]
+ */
 export function writeCommandFile(file, entries, uuid = randomUUID) {
   if (!file) throw new Error("GitHub command file path is not available");
 
@@ -215,18 +369,22 @@ export function writeCommandFile(file, entries, uuid = randomUUID) {
   }
 }
 
+/** @param {unknown} message */
 export function writeError(message) {
   console.error(`::error title=Patchworks::${escapeAnnotation(message)}`);
 }
 
+/** @param {unknown} message */
 export function writeWarning(message) {
   console.warn(`::warning title=Patchworks::${escapeAnnotation(message)}`);
 }
 
+/** @param {string | undefined} file @param {string} markdown */
 export function appendSummary(file, markdown) {
   if (file) appendFileSync(file, `${markdown.trim()}\n`, "utf8");
 }
 
+/** @param {PublishContext & { customToken: boolean }} options */
 export async function preflight({
   apiUrl,
   branch,
@@ -249,19 +407,10 @@ export async function preflight({
     };
   }
 
-  const { owner, name } = normalizeRepository(repository);
-  const repositoryPath = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
-  const pullsUrl = apiEndpoint(
-    apiUrl,
-    `${repositoryPath}/pulls`,
-  );
-  pullsUrl.searchParams.set("state", "open");
-  pullsUrl.searchParams.set("head", `${owner}:${branch}`);
-  pullsUrl.searchParams.set("per_page", "1");
-
+  const { pullsUrl, openPullsUrl, branchUrl } = updateEndpoints(apiUrl, repository, branch);
   let pulls;
   try {
-    pulls = await requestJson(pullsUrl, token, fetchImpl);
+    ({ data: pulls } = await requestJson(openPullsUrl, token, fetchImpl));
   } catch (error) {
     return {
       blocked: true,
@@ -282,7 +431,8 @@ export async function preflight({
   }
 
   if (pulls.length > 0) {
-    const url = typeof pulls[0]?.html_url === "string" ? pulls[0].html_url : "";
+    const pull = /** @type {unknown} */ (pulls[0]);
+    const url = isObject(pull) && typeof pull.html_url === "string" ? pull.html_url : "";
     return {
       blocked: false,
       message: url
@@ -297,63 +447,33 @@ export async function preflight({
     };
   }
 
-  const branchUrl = apiEndpoint(
-    apiUrl,
-    `${repositoryPath}/git/ref/heads/${encodePath(branch)}`,
-  );
-  let existingBranchSha = null;
-
+  let branchSnapshot;
   try {
-    existingBranchSha = branchSha(
-      await requestJson(branchUrl, token, fetchImpl),
-    );
-    if (!existingBranchSha) {
-      return blockedPreflight(
-        `GitHub returned invalid metadata for the existing update branch ${JSON.stringify(branch)}. Patchworks stopped before checkout to preserve that branch.`,
-        customToken,
-      );
-    }
+    branchSnapshot = await readBranchSnapshot(branchUrl, token, fetchImpl);
   } catch (error) {
-    if (apiErrorStatus(error) !== 404) {
-      return blockedPreflight(
-        `Patchworks could not determine whether update branch ${JSON.stringify(branch)} already exists. It stopped before checkout to preserve any orphaned or human commits. ${error instanceof Error ? error.message : String(error)}`,
-        customToken,
-      );
-    }
+    return blockedPreflight(
+      `Patchworks could not determine whether update branch ${JSON.stringify(branch)} already exists. It stopped before checkout to preserve any orphaned or human commits. ${error instanceof Error ? error.message : String(error)}`,
+      customToken,
+    );
   }
 
-  if (existingBranchSha) {
-    const closedPullsUrl = apiEndpoint(apiUrl, `${repositoryPath}/pulls`);
-    closedPullsUrl.searchParams.set("state", "closed");
-    closedPullsUrl.searchParams.set("head", `${owner}:${branch}`);
-    closedPullsUrl.searchParams.set("sort", "updated");
-    closedPullsUrl.searchParams.set("direction", "desc");
-    closedPullsUrl.searchParams.set("per_page", "100");
-
-    let closedPulls;
+  if (branchSnapshot !== "absent") {
+    let mergedHead;
     try {
-      closedPulls = await requestJson(closedPullsUrl, token, fetchImpl);
+      mergedHead = await latestMergedHead(pullsUrl, token, fetchImpl);
     } catch (error) {
       return blockedPreflight(
-        `Patchworks found update branch ${JSON.stringify(branch)} without an open pull request, but could not verify its merged pull-request history. It stopped before checkout to preserve the branch. ${error instanceof Error ? error.message : String(error)}`,
+        `Patchworks found update branch ${JSON.stringify(branch)} without an open pull request, but could not verify its merged pull-request history. It stopped before checkout to preserve the branch. ${ORPHAN_BRANCH_RECOVERY} ${error instanceof Error ? error.message : String(error)}`,
         customToken,
       );
     }
 
-    if (!Array.isArray(closedPulls)) {
-      return blockedPreflight(
-        `GitHub returned invalid pull-request history for update branch ${JSON.stringify(branch)}. Patchworks stopped before checkout to preserve the branch.`,
-        customToken,
-      );
-    }
-
-    const newestMerged = newestMergedPullRequest(closedPulls);
-    if (!newestMerged || newestMerged.headSha !== existingBranchSha) {
-      const expected = newestMerged
-        ? ` The newest merged pull request ended at ${newestMerged.headSha}, while the branch is at ${existingBranchSha}.`
+    if (mergedHead !== branchSnapshot) {
+      const expected = mergedHead
+        ? ` The newest merged pull request ended at ${mergedHead}, while the branch is at ${branchSnapshot}.`
         : " No merged pull request for this branch was found.";
       return blockedPreflight(
-        `Update branch ${JSON.stringify(branch)} exists without an open pull request, and Patchworks cannot prove it is an untouched branch left by the newest merged pull request.${expected} Inspect, rename, or delete the branch deliberately before retrying; Patchworks will not overwrite possible orphaned or human commits.`,
+        `Update branch ${JSON.stringify(branch)} exists without an open pull request, and Patchworks cannot prove it is an untouched branch left by the newest merged pull request.${expected} It stopped before checkout to preserve the branch. ${ORPHAN_BRANCH_RECOVERY}`,
         customToken,
       );
     }
@@ -363,6 +483,7 @@ export async function preflight({
     blocked: false,
     ...(customToken ? {} : { message: defaultTokenWarning() }),
     outputs: {
+      branch_snapshot: branchSnapshot,
       permission_check: permissionCheck(customToken),
       pull_request_url: "",
       skip: "false",
@@ -371,6 +492,34 @@ export async function preflight({
   };
 }
 
+/** @param {PublishContext & { expectedBranch: string }} options */
+export async function guardPublish({
+  apiUrl,
+  branch,
+  expectedBranch,
+  fetchImpl = globalThis.fetch,
+  repository,
+  token,
+}) {
+  if (!token || (expectedBranch !== "absent" && !isCommitSha(expectedBranch))) {
+    throw new Error("Patchworks cannot verify the update branch without a token and a valid preflight branch snapshot");
+  }
+  // The downstream action acquires its own push lease. This guard only catches changes visible during these reads.
+  const { openPullsUrl, branchUrl } = updateEndpoints(apiUrl, repository, branch);
+  const { data: pulls } = await requestJson(openPullsUrl, token, fetchImpl);
+  if (!Array.isArray(pulls)) {
+    throw new Error("GitHub returned an invalid pull request response");
+  }
+  if (pulls.length > 0) {
+    throw new Error("An open Patchworks pull request appeared after preflight. Rerun the update to pick up the existing pull request.");
+  }
+  const branchSnapshot = await readBranchSnapshot(branchUrl, token, fetchImpl);
+  if (branchSnapshot !== expectedBranch) {
+    throw new Error(`Update branch ${JSON.stringify(branch)} changed after preflight (expected ${expectedBranch}, found ${branchSnapshot}). Rerun the update to recheck branch safety.`);
+  }
+}
+
+/** @param {string} workspace */
 function readTemplateRepository(workspace) {
   try {
     const configPath = join(workspace, ".patchworks.json");
@@ -382,8 +531,8 @@ function readTemplateRepository(workspace) {
     ) {
       return "";
     }
-    const config = JSON.parse(readFileSync(configPath, "utf8"));
-    return typeof config?.template?.repository === "string"
+    const config = /** @type {unknown} */ (JSON.parse(readFileSync(configPath, "utf8")));
+    return isObject(config) && isObject(config.template) && typeof config.template.repository === "string"
       ? config.template.repository
       : "";
   } catch {
@@ -391,6 +540,7 @@ function readTemplateRepository(workspace) {
   }
 }
 
+/** @param {string} repository @param {string} serverUrl @param {string} token @returns {[string, string][]} */
 function templateAuthentication(repository, serverUrl, token) {
   if (!repository || !token) return [];
 
@@ -448,17 +598,18 @@ function templateAuthentication(repository, serverUrl, token) {
   const authentication = Buffer.from(`x-access-token:${token}`).toString(
     "base64",
   );
-  return [
+  /** @type {[string, string][]} */
+  const entries = [
     [
       `http.${serverOrigin}/.extraheader`,
       `AUTHORIZATION: basic ${authentication}`,
     ],
-    ...(rewriteFrom
-      ? [[`url.${serverOrigin}/.insteadOf`, rewriteFrom]]
-      : []),
   ];
+  if (rewriteFrom) entries.push([`url.${serverOrigin}/.insteadOf`, rewriteFrom]);
+  return entries;
 }
 
+/** @param {NodeJS.ProcessEnv} env @param {[string, string][]} entries */
 function appendGitConfig(env, entries) {
   const count = Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10);
   const startIndex = Number.isFinite(count) && count >= 0 ? count : 0;
@@ -472,9 +623,10 @@ function appendGitConfig(env, entries) {
   }
 }
 
+/** @param {string} actionPath @param {string} requestedSpec */
 export function resolvePackageSpec(actionPath, requestedSpec) {
   if (requestedSpec) {
-    const hasControlCharacter = [...requestedSpec].some((character) => {
+    const hasControlCharacter = Array.from(requestedSpec).some((character) => {
       const code = character.codePointAt(0);
       return code !== undefined && (code < 32 || code === 127);
     });
@@ -489,8 +641,8 @@ export function resolvePackageSpec(actionPath, requestedSpec) {
   }
 
   const manifestPath = join(actionPath, "packages", "patchworks", "package.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  if (manifest.name !== "patchworks" || typeof manifest.version !== "string") {
+  const manifest = /** @type {unknown} */ (JSON.parse(readFileSync(manifestPath, "utf8")));
+  if (!isObject(manifest) || manifest.name !== "patchworks" || typeof manifest.version !== "string") {
     throw new Error(`Invalid Patchworks package manifest at ${manifestPath}`);
   }
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(manifest.version)) {
@@ -499,6 +651,16 @@ export function resolvePackageSpec(actionPath, requestedSpec) {
   return `patchworks@${manifest.version}`;
 }
 
+/**
+ * @param {object} options
+ * @param {string} options.actionPath
+ * @param {string | undefined} options.githubOutput
+ * @param {string} options.packageSpec
+ * @param {string} [options.serverUrl]
+ * @param {typeof spawnSync} [options.spawn]
+ * @param {string} options.token
+ * @param {string} options.workspace
+ */
 export function runUpdate({
   actionPath,
   githubOutput,
@@ -513,6 +675,7 @@ export function runUpdate({
   const reportPath = join(reportDirectory, "report.json");
   writeCommandFile(githubOutput, { report_path: reportPath });
 
+  /** @type {NodeJS.ProcessEnv} */
   const env = {
     ...process.env,
     GITHUB_WORKSPACE: workspace,
@@ -558,6 +721,7 @@ export function runUpdate({
   return { reportPath, resolvedPackage };
 }
 
+/** @param {string} workspace @param {typeof spawnSync} [spawn] */
 export function readChangedPaths(workspace, spawn = spawnSync) {
   const result = spawn(
     "git",
@@ -571,7 +735,9 @@ export function readChangedPaths(workspace, spawn = spawnSync) {
   return parseGitStatus(result.stdout ?? "");
 }
 
+/** @param {{ reportPath: string, workspace: string, spawn?: typeof spawnSync }} options */
 export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
+  /** @type {unknown} */
   let report;
   try {
     report = JSON.parse(readFileSync(reportPath, "utf8"));
@@ -581,7 +747,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
     );
   }
 
-  if (!report || typeof report !== "object" || Array.isArray(report)) {
+  if (!isObject(report)) {
     throw new Error("Patchworks report must be a JSON object");
   }
 
@@ -655,14 +821,12 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
     ].join("\n"),
     outputs: {
       commit_message: typeof commitMessage === "string" ? commitMessage : "",
-      current_commit: String(
-        reportValue(report, "currentCommit", "current_commit") ?? "",
-      ),
+      current_commit: commitOutput(reportValue(report, "currentCommit", "current_commit")),
       engine_status: engineStatus,
       has_changes: hasChanges ? "true" : "false",
       has_rejects: rejectFiles.length > 0 ? "true" : "false",
       had_conflicts: hadConflicts ? "true" : "false",
-      next_commit: String(reportValue(report, "nextCommit", "next_commit") ?? ""),
+      next_commit: commitOutput(reportValue(report, "nextCommit", "next_commit")),
       pr_body: prBody,
       pr_title: typeof prTitle === "string" ? prTitle : "",
       reject_files: rejectFiles.join("\n"),
@@ -675,6 +839,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   };
 }
 
+/** @param {{ customToken: boolean, workflowFiles: string[] }} options */
 export function guardWorkflowChanges({ customToken, workflowFiles }) {
   if (!customToken && workflowFiles.length > 0) {
     const listedFiles = workflowFiles
@@ -690,6 +855,7 @@ export function guardWorkflowChanges({ customToken, workflowFiles }) {
   return { blocked: false };
 }
 
+/** @param {string} value */
 export function parseWorkflowFiles(value) {
   const parsed = JSON.parse(value || "[]");
   return safeJsonArray(parsed);

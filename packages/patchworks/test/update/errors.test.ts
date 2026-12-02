@@ -2,6 +2,7 @@ import {
   access,
   mkdir,
   readFile,
+  rename,
   rm,
   symlink,
   utimes,
@@ -9,6 +10,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createGitRunner, type GitRunner } from "../../src/core/git.js";
 import { parsePatchworksConfig } from "../../src/update/config.js";
 import { runPatchworksUpdate } from "../../src/update/index.js";
 import {
@@ -204,6 +206,137 @@ describe("update preconditions", () => {
 });
 
 describe("history and transactional safety", () => {
+  it("rolls back a prepared patch and preserves unrelated work created during the run", async () => {
+    const { project, template } = await fixture();
+    const configPath = path.join(project, ".patchworks.json");
+    const originalConfig = await readFile(configPath);
+    await writeFile(path.join(project, ".gitignore"), "*.local\n");
+    await commitAll(project, "ignore local files");
+    await writeFile(path.join(template, "hello.txt"), "version two\n");
+    await mkdir(path.join(template, "added"));
+    await writeFile(path.join(template, "added", "new[1].txt"), "generated\n");
+    const nextCommit = await commitAll(template, "update tracked and new paths");
+
+    const realGit = createGitRunner(project);
+    const failure = new Error("injected result collection failure");
+    const observed: { commit?: string; tracked?: string; added?: string } = {};
+    const gitRunner: GitRunner = async (args, options) => {
+      if (args[0] === "diff" && args.includes("HEAD")) {
+        observed.commit = JSON.parse(await readFile(configPath, "utf8")).commit;
+        observed.tracked = await readFile(path.join(project, "hello.txt"), "utf8");
+        observed.added = await readFile(path.join(project, "added", "new[1].txt"), "utf8");
+        await writeFile(path.join(project, "added", "new1.txt"), "new untracked work\n");
+        await writeFile(path.join(project, "added", "notes.local"), "new ignored work\n");
+        await writeFile(path.join(project, "staged.txt"), "new staged work\n");
+        await git(project, "add", "--", "staged.txt");
+        throw failure;
+      }
+      return realGit(args, options);
+    };
+
+    await expect(runPatchworksUpdate({ workspace: project, gitRunner })).rejects.toBe(failure);
+    expect(observed).toEqual({
+      commit: nextCommit,
+      tracked: "version two\n",
+      added: "generated\n",
+    });
+    expect(await readFile(configPath)).toEqual(originalConfig);
+    expect(await readFile(path.join(project, "hello.txt"), "utf8")).toBe("version one\n");
+    await expect(access(path.join(project, "added", "new[1].txt"))).rejects.toThrow("ENOENT");
+    expect(await readFile(path.join(project, "added", "new1.txt"), "utf8")).toBe("new untracked work\n");
+    expect(await readFile(path.join(project, "added", "notes.local"), "utf8")).toBe("new ignored work\n");
+    expect(await git(project, "diff", "--cached", "--name-only")).toBe("staged.txt");
+    await expect(access(path.join(project, ".git", "patchworks.lock"))).rejects.toThrow("ENOENT");
+    expect(await git(project, "for-each-ref", "refs/patchworks")).toBe("");
+
+    await git(project, "reset", "--", "staged.txt");
+    await rm(path.join(project, "staged.txt"));
+    await rm(path.join(project, "added", "new1.txt"));
+    await expect(runPatchworksUpdate({ workspace: project })).resolves.toMatchObject({
+      nextCommit,
+      status: "updated",
+    });
+    expect(await readFile(path.join(project, "added", "notes.local"), "utf8")).toBe("new ignored work\n");
+  });
+
+  it("preserves the update failure and releases the lock even when ref cleanup fails", async () => {
+    const { project } = await fixture();
+    const realGit = createGitRunner(project);
+    const failure = new Error("injected template history failure");
+    const gitRunner: GitRunner = async (args, options) => {
+      if (args[0] === "cat-file") throw failure;
+      if (args[0] === "update-ref" && args[1] === "-d") {
+        throw new Error("injected ref cleanup failure");
+      }
+      return realGit(args, options);
+    };
+
+    await expect(runPatchworksUpdate({ workspace: project, gitRunner })).rejects.toMatchObject({
+      cause: failure,
+      message: expect.stringMatching(/injected template history failure[\s\S]*injected ref cleanup failure/),
+    });
+    await expect(runPatchworksUpdate({ workspace: project })).resolves.toMatchObject({
+      status: "up-to-date",
+    });
+  });
+
+  it("removes only the conflict artifacts it generated after a later failure", async () => {
+    const { project, template } = await fixture();
+    await writeFile(path.join(project, "hello.txt"), "downstream version\n");
+    await commitAll(project, "customize the project");
+    await writeFile(path.join(template, "hello.txt"), "upstream version\n");
+    const nextCommit = await commitAll(template, "introduce a conflict");
+    const conflictDirectory = path.join(project, ".patchworks-rejects", nextCommit);
+    const reject = path.join(conflictDirectory, "files", "hello.txt.rej");
+    const note = path.join(conflictDirectory, "files", "notes.txt");
+    const realGit = createGitRunner(project);
+    const failure = new Error("injected conflict result failure");
+    let generatedReject: string | undefined;
+    const gitRunner: GitRunner = async (args, options) => {
+      if (args[0] === "diff" && args.includes("HEAD")) {
+        generatedReject = await readFile(reject, "utf8");
+        await writeFile(note, "keep these notes\n");
+        throw failure;
+      }
+      return realGit(args, options);
+    };
+
+    await expect(runPatchworksUpdate({ workspace: project, gitRunner })).rejects.toBe(failure);
+    expect(generatedReject).toContain("upstream version");
+    expect(await readFile(note, "utf8")).toBe("keep these notes\n");
+    await expect(access(reject)).rejects.toThrow("ENOENT");
+    await expect(access(path.join(conflictDirectory, "template.patch"))).rejects.toThrow("ENOENT");
+    expect(await git(project, "diff", "--name-only", "HEAD")).toBe("");
+  });
+
+  it("refuses to clean a generated file through a newly introduced symlink ancestor", async () => {
+    const { project, root, template } = await fixture();
+    await mkdir(path.join(template, "added"));
+    await writeFile(path.join(template, "added", "file.txt"), "generated\n");
+    await commitAll(template, "add a nested file");
+    const outside = path.join(root, "outside");
+    await mkdir(outside);
+    await writeFile(path.join(outside, "file.txt"), "keep this file\n");
+    const realGit = createGitRunner(project);
+    const failure = new Error("injected result collection failure");
+    const gitRunner: GitRunner = async (args, options) => {
+      if (args[0] === "diff" && args.includes("HEAD")) {
+        await rename(path.join(project, "added"), path.join(project, "moved"));
+        await symlink(outside, path.join(project, "added"), "dir");
+        throw failure;
+      }
+      return realGit(args, options);
+    };
+
+    await expect(runPatchworksUpdate({ workspace: project, gitRunner })).rejects.toMatchObject({
+      cause: failure,
+      message: expect.stringContaining("unsafe path added"),
+    });
+    expect(await readFile(path.join(outside, "file.txt"), "utf8")).toBe("keep this file\n");
+    expect(await git(project, "diff", "--name-only", "HEAD")).toBe("");
+    await expect(access(path.join(project, ".git", "patchworks.lock"))).rejects.toThrow("ENOENT");
+  });
+
   it("never overwrites an existing ignored template target", async () => {
     const repositories = await fixture();
     await writeFile(path.join(repositories.project, ".gitignore"), ".env.local\n");

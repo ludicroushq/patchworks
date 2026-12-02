@@ -6,12 +6,19 @@ import {
   rename,
 } from "node:fs/promises";
 import path from "node:path";
+import { pathState } from "../core/fs.js";
 import type { GitRunner } from "../core/git.js";
 
 export type PreparedPatchPath = {
   isGitlink: boolean;
   path: string;
   wasTracked: boolean;
+};
+
+export type PatchRecovery = {
+  mode?: "index" | "reject";
+  artifactFiles: string[];
+  artifactDirectories: string[];
 };
 
 export type PatchApplicationResult = {
@@ -23,18 +30,7 @@ export type PatchApplicationResult = {
   diagnostic?: string;
 };
 
-async function pathState(filePath: string) {
-  try {
-    return await lstat(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return null;
-    }
-    throw error;
-  }
-}
-
-function resolveSafePath(workspace: string, relativePath: string): string {
+export function resolveSafePath(workspace: string, relativePath: string): string {
   if (!relativePath || path.isAbsolute(relativePath)) {
     throw new Error(`Template patch contains an unsafe path: ${relativePath}`);
   }
@@ -46,7 +42,7 @@ function resolveSafePath(workspace: string, relativePath: string): string {
   return resolved;
 }
 
-async function assertSafeAncestors(
+export async function assertSafeAncestors(
   workspace: string,
   filePath: string,
 ): Promise<void> {
@@ -102,11 +98,14 @@ export async function preparePatchPaths(
     const target = resolveSafePath(workspace, relativePath);
     await assertSafeAncestors(workspace, target);
     const targetState = await pathState(target);
-    const tracked = await gitRunner(
-      ["ls-files", "--error-unmatch", "--", relativePath],
-      { allowFailure: true },
-    );
-    const wasTracked = tracked.code === 0;
+    const tracked = await gitRunner([
+      "--literal-pathspecs",
+      "ls-files",
+      "-z",
+      "--",
+      relativePath,
+    ]);
+    const wasTracked = tracked.stdout.split("\0").includes(relativePath);
     if (!wasTracked && targetState) {
       throw new Error(
         `Template path ${relativePath} already exists as an ignored or untracked file. Patchworks will not overwrite it.`,
@@ -136,13 +135,17 @@ async function markNewFilesForReview(
 ): Promise<void> {
   const existing: string[] = [];
   for (const relativePath of paths) {
-    if (await pathState(resolveSafePath(workspace, relativePath))) {
+    const target = resolveSafePath(workspace, relativePath);
+    await assertSafeAncestors(workspace, target);
+    const state = await pathState(target);
+    if (state && !state.isDirectory()) {
       existing.push(relativePath);
     }
   }
 
   for (let index = 0; index < existing.length; index += 200) {
     await gitRunner([
+      "--literal-pathspecs",
       "add",
       "--intent-to-add",
       "--force",
@@ -160,6 +163,7 @@ async function unstageForReview(
   const ordinaryPaths = preparedPaths.filter(({ isGitlink }) => !isGitlink);
   for (let index = 0; index < ordinaryPaths.length; index += 200) {
     await gitRunner([
+      "--literal-pathspecs",
       "reset",
       "--mixed",
       "--quiet",
@@ -182,10 +186,13 @@ async function createConflictArtifacts(
   patchFile: string,
   commit: string,
   preparedPaths: readonly PreparedPatchPath[],
+  recovery?: PatchRecovery,
 ): Promise<{ fullPatch: string; rejectArtifacts: string[] }> {
   const base = path.join(workspace, ".patchworks-rejects");
   const directory = path.join(base, commit);
-  await mkdir(base, { recursive: true, mode: 0o755 });
+  if (await mkdir(base, { recursive: true, mode: 0o755 })) {
+    recovery?.artifactDirectories.push(path.relative(workspace, base));
+  }
   const baseState = await lstat(base);
   if (baseState.isSymbolicLink() || !baseState.isDirectory()) {
     throw new Error(
@@ -193,13 +200,17 @@ async function createConflictArtifacts(
     );
   }
   await mkdir(directory, { mode: 0o755 });
+  recovery?.artifactDirectories.push(path.relative(workspace, directory));
 
   const fullPatchPath = path.join(directory, "template.patch");
   await copyFile(patchFile, fullPatchPath, constants.COPYFILE_EXCL);
+  const fullPatch = path.relative(workspace, fullPatchPath);
+  recovery?.artifactFiles.push(fullPatch);
   const rejectArtifacts: string[] = [];
 
   for (const prepared of preparedPaths) {
     const source = `${resolveSafePath(workspace, prepared.path)}.rej`;
+    await assertSafeAncestors(workspace, source);
     const sourceState = await pathState(source);
     if (!sourceState) {
       continue;
@@ -217,13 +228,25 @@ async function createConflictArtifacts(
         `${prepared.path}.rej`,
       ),
     );
-    await mkdir(path.dirname(destination), { recursive: true, mode: 0o755 });
+    await assertSafeAncestors(workspace, destination);
+    const parent = path.dirname(destination);
+    const firstCreated = await mkdir(parent, { recursive: true, mode: 0o755 });
+    if (firstCreated && recovery) {
+      let created = parent;
+      while (created !== firstCreated) {
+        recovery.artifactDirectories.push(path.relative(workspace, created));
+        created = path.dirname(created);
+      }
+      recovery.artifactDirectories.push(path.relative(workspace, firstCreated));
+    }
     await rename(source, destination);
-    rejectArtifacts.push(path.relative(workspace, destination));
+    const reject = path.relative(workspace, destination);
+    rejectArtifacts.push(reject);
+    recovery?.artifactFiles.push(reject);
   }
 
   return {
-    fullPatch: path.relative(workspace, fullPatchPath),
+    fullPatch,
     rejectArtifacts,
   };
 }
@@ -234,6 +257,7 @@ export async function applyPatch(
   nextCommit: string,
   preparedPaths: readonly PreparedPatchPath[],
   gitRunner: GitRunner,
+  recovery?: PatchRecovery,
 ): Promise<PatchApplicationResult> {
   const commonArguments = ["--binary", "--whitespace=nowarn", patchFile];
   const check = await gitRunner(
@@ -242,6 +266,7 @@ export async function applyPatch(
   );
 
   if (check.code === 0) {
+    if (recovery) recovery.mode = "index";
     await gitRunner(["apply", "--index", ...commonArguments]);
     await unstageForReview(workspace, preparedPaths, gitRunner);
     return {
@@ -267,6 +292,7 @@ export async function applyPatch(
     };
   }
 
+  if (recovery) recovery.mode = "reject";
   const result = await gitRunner(
     ["apply", "--reject", ...commonArguments],
     { allowFailure: true },
@@ -291,6 +317,7 @@ export async function applyPatch(
     patchFile,
     nextCommit,
     preparedPaths,
+    recovery,
   );
   await markNewFilesForReview(
     workspace,

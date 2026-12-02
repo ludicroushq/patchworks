@@ -13,6 +13,7 @@
   },
   "include": [
     "packages/*/test/**/*.ts",
+    "packages/*/tsdown.config.ts",
     "packages/*/vitest.config.ts",
     "tooling/**/*.ts",
     "vitest.config.ts"

@@ -30,7 +30,7 @@
   ],
   "scripts": {
     "build": "tsdown",
-    "clean": "rm -rf dist tsconfig.tsbuildinfo .turbo",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo",
     "dev": "tsdown --watch",
     "test": "vitest run --config vitest.config.ts",
     "test:coverage": "vitest run --config vitest.config.ts --coverage",

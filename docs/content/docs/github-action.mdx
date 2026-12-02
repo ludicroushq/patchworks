@@ -69,14 +69,16 @@ With no open pull request, the action:
 3. Executes `patchworks update --report <temporary-path>`.
 4. Reconciles the report with the real Git working tree, including unusual
    filenames, reject artifacts, and changed workflow files.
-5. Uses
+5. Checks workflow-file permissions and verifies that the update branch and
+   open pull request state still match preflight.
+6. Uses
    [`peter-evans/create-pull-request`](https://github.com/peter-evans/create-pull-request)
    to open a pull request containing all prepared changes and a current reject
    list. A conflicted update still opens a reviewable pull request.
 
-The action does not touch the update branch while its pull request is open.
-Merge or close that pull request before asking Patchworks to prepare the next
-template commit.
+Later runs skip checkout while that pull request is open. If the branch push
+succeeds but pull request creation fails, inspect the surviving branch. You
+can open a pull request from it to keep the prepared changes.
 
 Rewritten template history is not rebased automatically. Run the CLI locally,
 review the new history, and use `patchworks update --rebase` explicitly.

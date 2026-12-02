@@ -1,6 +1,7 @@
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { verifyAction } from "./action-artifacts.js";
 
 interface PackageJson {
   bin?: Record<string, string>;
@@ -44,10 +45,11 @@ async function readJson<T>(filePath: string): Promise<T> {
 async function run(
   command: string[],
   cwd: string,
+  env = process.env,
 ): Promise<{ stderr: string; stdout: string }> {
   const child = Bun.spawn(command, {
     cwd,
-    env: process.env,
+    env,
     stderr: "pipe",
     stdout: "pipe",
   });
@@ -158,6 +160,84 @@ async function packPackage(
   packageInfo.tarball = tarball;
 }
 
+async function verifyCreateAndUpdate(
+  executable: string,
+  directory: string,
+  actionTarball?: string,
+) {
+  const template = join(directory, "template");
+  const project = join(directory, "project");
+  const report = join(directory, "update.json");
+  const sample = join(template, "sample.txt");
+  await mkdir(template);
+
+  const git = async (cwd: string, ...args: string[]) =>
+    (await run(["git", ...args], cwd)).stdout.trim();
+  await git(template, "init", "--initial-branch=main");
+  await git(template, "config", "user.name", "Patchworks Smoke Test");
+  await git(template, "config", "user.email", "smoke@patchworks.invalid");
+  await git(template, "config", "commit.gpgsign", "false");
+  await git(template, "config", "core.hooksPath", "/dev/null");
+  await writeFile(sample, "version one\n");
+  await git(template, "add", "sample.txt");
+  await git(template, "commit", "-m", "Initial template");
+  const templateTree = await git(template, "rev-parse", "HEAD^{tree}");
+
+  // The fixture supplies commit identity even when the developer has no global Git config.
+  await run([executable, "create", template, project], template);
+  invariant(
+    (await git(project, "rev-parse", "HEAD^1^{tree}")) === templateTree,
+    "Packed CLI create did not preserve the template tree",
+  );
+
+  const actionProject = join(directory, "action-project");
+  if (actionTarball) {
+    await run([executable, "create", template, actionProject], template);
+    await writeFile(join(actionProject, "sample.txt"), "downstream version\n");
+    await git(
+      actionProject,
+      "-c", "user.name=Patchworks Smoke Test",
+      "-c", "user.email=smoke@patchworks.invalid",
+      "-c", "commit.gpgsign=false",
+      "-c", "core.hooksPath=/dev/null",
+      "commit", "-am", "Change sample downstream",
+    );
+    const workflowDirectory = join(template, ".github", "workflows");
+    await mkdir(workflowDirectory, { recursive: true });
+    await writeFile(
+      join(workflowDirectory, "template-ci.yml"),
+      "name: Template CI\non: push\njobs:\n  checks:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo fixture\n",
+    );
+  }
+  await writeFile(sample, "version two\n");
+  await git(template, "add", "--all");
+  await git(template, "commit", "-m", "Update the template");
+  const nextCommit = await git(template, "rev-parse", "HEAD");
+  await run([executable, "update", "--report", report], project, {
+    ...process.env,
+    GITHUB_WORKSPACE: project,
+  });
+  const result = await readJson<{ status: string; nextCommit: string }>(report);
+  invariant(
+    result.status === "updated" && result.nextCommit === nextCommit,
+    "Packed CLI update did not advance tracking",
+  );
+  invariant(
+    (await readFile(join(project, "sample.txt"), "utf8")) === "version two\n",
+    "Packed CLI update did not apply the template diff",
+  );
+  invariant(
+    (await git(project, "diff", "--cached", "--name-only")) === "",
+    "Packed CLI update unexpectedly staged files",
+  );
+  if (actionTarball) {
+    await verifyAction(
+      { directory, project: actionProject, tarball: actionTarball, nextCommit, repositoryRoot },
+      run,
+    );
+  }
+}
+
 async function verifyConsumer(
   manager: "bun" | "npm",
   directory: string,
@@ -201,6 +281,11 @@ async function verifyConsumer(
   await run(
     ["node", "--input-type=module", "--eval", "import('patchworks')"],
     directory,
+  );
+  await verifyCreateAndUpdate(
+    executable,
+    directory,
+    manager === "npm" ? packageInfo.tarball : undefined,
   );
 }
 

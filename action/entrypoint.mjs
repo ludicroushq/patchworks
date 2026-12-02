@@ -3,6 +3,7 @@
 import {
   appendSummary,
   collectReport,
+  guardPublish,
   guardWorkflowChanges,
   parseWorkflowFiles,
   preflight,
@@ -14,15 +15,21 @@ import {
 
 const mode = process.argv[2];
 
+function githubContext() {
+  return {
+    apiUrl: process.env.PATCHWORKS_API_URL || "https://api.github.com",
+    branch: process.env.PATCHWORKS_BRANCH || "patchworks/update",
+    repository: process.env.PATCHWORKS_REPOSITORY || "",
+    token: process.env.PATCHWORKS_TOKEN || "",
+  };
+}
+
 async function main() {
   switch (mode) {
     case "preflight": {
       const result = await preflight({
-        apiUrl: process.env.PATCHWORKS_API_URL || "https://api.github.com",
-        branch: process.env.PATCHWORKS_BRANCH || "patchworks/update",
+        ...githubContext(),
         customToken: process.env.PATCHWORKS_CUSTOM_TOKEN === "true",
-        repository: process.env.PATCHWORKS_REPOSITORY || "",
-        token: process.env.PATCHWORKS_TOKEN || "",
       });
       writeCommandFile(process.env.GITHUB_OUTPUT, result.outputs);
       if (result.message) {
@@ -73,6 +80,14 @@ async function main() {
         writeError(result.message);
         process.exitCode = 1;
       }
+      return;
+    }
+
+    case "guard-publish": {
+      await guardPublish({
+        ...githubContext(),
+        expectedBranch: process.env.PATCHWORKS_EXPECTED_BRANCH || "",
+      });
       return;
     }
 

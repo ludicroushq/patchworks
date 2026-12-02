@@ -26,11 +26,19 @@ describe("Git process runner", () => {
     const runner = createGitRunner(repository);
     const root = await runner(["rev-parse", "--show-toplevel"]);
     expect(await realpath(root.stdout.trim())).toBe(await realpath(repository));
+    await expect(runner(["show", "HEAD:file with spaces.txt"])).resolves.toEqual({
+      stdout: "content\n",
+      stderr: "",
+      code: 0,
+    });
 
     const object = await runner(["hash-object", "--stdin"], {
       input: "from stdin\n",
     });
     expect(object.stdout.trim()).toMatch(/^[0-9a-f]{40}$/);
+    const emptyObject = await runner(["hash-object", "--stdin"], { input: "" });
+    expect(emptyObject.stdout).not.toBe(object.stdout);
+    await expect(runner(["hash-object", "--stdin"])).resolves.toEqual(emptyObject);
   });
 
   it("returns allowed failures and throws useful errors otherwise", async () => {
