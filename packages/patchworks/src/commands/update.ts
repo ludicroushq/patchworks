@@ -14,7 +14,10 @@ export const updateCommand = command({
   },
   handler: async (opts) => {
     try {
-      const result = await runPatchworksUpdate({ rebase: opts.rebase ?? false });
+      const result = await runPatchworksUpdate({
+        rebase: opts.rebase ?? false,
+        onProgress: (message) => console.log(message),
+      });
 
       if (opts.report) {
         await fs.writeFile(opts.report, JSON.stringify(result, null, 2), "utf8");

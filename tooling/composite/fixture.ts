@@ -71,10 +71,12 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
   const remote = join(root, "project.git");
   const transportLog = join(root, "transport.jsonl");
   await writeFile(transportLog, "");
-  for (const directory of [template, project]) {
-    await mkdir(directory);
-    await git(directory, env, "init", "--initial-branch", base);
-  }
+  await Promise.all(
+    [template, project].map(async (directory) => {
+      await mkdir(directory);
+      await git(directory, env, "init", "--initial-branch", base);
+    }),
+  );
 
   if (options.change.startsWith("gitlink-")) {
     const dependency = join(root, "dependency");
@@ -82,17 +84,19 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
     await git(dependency, env, "init", "--initial-branch", base);
     await writeFile(join(dependency, "dependency.txt"), "version one\n");
     const pointer = await commit(dependency, env, "Initial dependency");
-    for (const directory of [template, project]) {
-      await mkdir(join(directory, gitlink));
-      await git(
-        directory,
-        env,
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        `160000,${pointer},${gitlink}`,
-      );
-    }
+    await Promise.all(
+      [template, project].map(async (directory) => {
+        await mkdir(join(directory, gitlink));
+        await git(
+          directory,
+          env,
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${pointer},${gitlink}`,
+        );
+      }),
+    );
   }
 
   await writeFile(join(template, "sample.txt"), "version one\n");

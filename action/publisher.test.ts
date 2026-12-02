@@ -1,4 +1,9 @@
-import type { SpawnSyncOptions } from "node:child_process";
+import type {
+  SpawnSyncOptions,
+  SpawnSyncOptionsWithBufferEncoding,
+  SpawnSyncOptionsWithStringEncoding,
+  SpawnSyncReturns,
+} from "node:child_process";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -61,9 +66,36 @@ function fixture() {
   const transport: { args: readonly string[]; env: NodeJS.ProcessEnv | undefined }[] = [];
   const beforePush = vi.fn<() => void>();
   const afterPush = vi.fn<() => void>();
-  const spawn = ((program: string, args: readonly string[], options: SpawnSyncOptions) => {
+  function spawn(
+    program: string,
+    options: SpawnSyncOptionsWithStringEncoding,
+  ): SpawnSyncReturns<string>;
+  function spawn(
+    program: string,
+    args: readonly string[],
+    options: SpawnSyncOptionsWithStringEncoding,
+  ): SpawnSyncReturns<string>;
+  function spawn(
+    program: string,
+    argsOrOptions?: readonly string[] | SpawnSyncOptionsWithBufferEncoding,
+    options?: SpawnSyncOptionsWithBufferEncoding,
+  ): SpawnSyncReturns<Buffer<ArrayBuffer>>;
+  function spawn(
+    program: string,
+    argsOrOptions?: readonly string[] | SpawnSyncOptions,
+    options?: SpawnSyncOptions,
+  ): SpawnSyncReturns<string | Buffer<ArrayBuffer>>;
+  function spawn(
+    program: string,
+    argsOrOptions?: readonly string[] | SpawnSyncOptions,
+    options?: SpawnSyncOptions,
+  ) {
+    if (!argsOrOptions || !("length" in argsOrOptions)) {
+      return spawnSync(program, argsOrOptions ?? options);
+    }
+    const args = argsOrOptions;
     if (!args.includes(origin)) return spawnSync(program, args, options);
-    transport.push({ args, env: options.env });
+    transport.push({ args, env: options?.env });
     const isPush = args[0] === "push";
     if (isPush) beforePush();
     const result = spawnSync(
@@ -73,7 +105,7 @@ function fixture() {
     );
     if (isPush && result.status === 0) afterPush();
     return result;
-  }) as typeof spawnSync;
+  }
 
   function pull() {
     return {

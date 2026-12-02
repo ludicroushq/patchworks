@@ -1,8 +1,13 @@
+import { run } from "@drizzle-team/brocli";
 import { promises as fs } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { stripVTControlCharacters } from "node:util";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { updateCommand } from "../../src/commands/update.js";
+import { runPatchworksUpdate } from "../../src/update/index.js";
+import type { PatchworksResult } from "../../src/update/index.js";
 
-const updateResult = {
-  status: "up-to-date" as const,
+const updateResult: PatchworksResult = {
+  status: "up-to-date",
   hasChanges: false,
   hadConflicts: false,
   rebased: false,
@@ -19,47 +24,51 @@ const updateResult = {
 };
 
 vi.mock("../../src/update/index.js", () => ({
-  runPatchworksUpdate: vi.fn<(options?: { rebase?: boolean }) => Promise<typeof updateResult>>(
-    async () => updateResult,
-  ),
+  runPatchworksUpdate: vi.fn<typeof runPatchworksUpdate>(),
 }));
-
-import { updateCommand } from "../../src/commands/update.js";
-import { runPatchworksUpdate } from "../../src/update/index.js";
 
 const mockedUpdate = vi.mocked(runPatchworksUpdate);
 
 describe("update command", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
+    mockedUpdate.mockResolvedValue(updateResult);
   });
 
   it("runs a normal update without writing a report", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const writeFile = vi.spyOn(fs, "writeFile").mockResolvedValue();
-    await updateCommand.handler!({
-      report: undefined,
-      rebase: undefined,
-    } as never);
+    mockedUpdate.mockImplementationOnce(async (options) => {
+      options?.onProgress?.("Fetching template history...");
+      options?.onProgress?.("Repository already matches the latest template commit.");
+      return updateResult;
+    });
+    await run([updateCommand], { argSource: ["node", "patchworks", "update"] });
 
-    expect(mockedUpdate).toHaveBeenCalledWith({ rebase: false });
+    expect(mockedUpdate).toHaveBeenCalledTimes(1);
+    expect(mockedUpdate.mock.lastCall?.[0]?.rebase).toBe(false);
     expect(writeFile).not.toHaveBeenCalled();
+    expect(log.mock.calls.slice(0, 2)).toEqual([
+      ["Fetching template history..."],
+      ["Repository already matches the latest template commit."],
+    ]);
+    expect(log).toHaveBeenCalledTimes(3);
+    expect(stripVTControlCharacters(String(log.mock.lastCall?.[0]))).toBe(
+      "No template updates to apply.",
+    );
   });
 
   it("forwards --rebase and writes the complete JSON report", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
     const writeFile = vi.spyOn(fs, "writeFile").mockResolvedValue();
-    await updateCommand.handler!({
-      report: "output.json",
-      rebase: true,
-    } as never);
+    await run([updateCommand], {
+      argSource: ["node", "patchworks", "update", "--report", "output.json", "--rebase"],
+    });
 
-    expect(mockedUpdate).toHaveBeenCalledWith({ rebase: true });
+    expect(mockedUpdate).toHaveBeenCalledTimes(1);
+    expect(mockedUpdate.mock.lastCall?.[0]?.rebase).toBe(true);
     expect(writeFile).toHaveBeenCalledWith(
       "output.json",
-      expect.stringContaining('"status": "up-to-date"'),
+      JSON.stringify(updateResult, null, 2),
       "utf8",
     );
   });

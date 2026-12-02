@@ -22,7 +22,6 @@ export type PatchApplicationResult = {
   hadConflicts: boolean;
   conflictArtifact?: string;
   rejectArtifacts: string[];
-  stagedPaths: string[];
   diagnostic?: string;
 };
 
@@ -202,12 +201,12 @@ async function createConflictArtifacts(
   patchFile: string,
   commit: string,
   preparedPaths: readonly PreparedPatchPath[],
-  recovery?: PatchRecovery,
+  recovery: PatchRecovery,
 ): Promise<{ fullPatch: string; rejectArtifacts: string[] }> {
   const base = path.join(workspace, ".patchworks-rejects");
   const directory = path.join(base, commit);
   if (await mkdir(base, { recursive: true, mode: 0o755 })) {
-    recovery?.artifactDirectories.push(path.relative(workspace, base));
+    recovery.artifactDirectories.push(path.relative(workspace, base));
   }
   const baseState = await lstat(base);
   if (baseState.isSymbolicLink() || !baseState.isDirectory()) {
@@ -216,12 +215,12 @@ async function createConflictArtifacts(
     );
   }
   await mkdir(directory, { mode: 0o755 });
-  recovery?.artifactDirectories.push(path.relative(workspace, directory));
+  recovery.artifactDirectories.push(path.relative(workspace, directory));
 
   const fullPatchPath = path.join(directory, "template.patch");
   await copyFile(patchFile, fullPatchPath, constants.COPYFILE_EXCL);
   const fullPatch = path.relative(workspace, fullPatchPath);
-  recovery?.artifactFiles.push(fullPatch);
+  recovery.artifactFiles.push(fullPatch);
   const rejectArtifacts: string[] = [];
 
   for (const prepared of preparedPaths) {
@@ -242,7 +241,7 @@ async function createConflictArtifacts(
     await assertSafeAncestors(workspace, destination);
     const parent = path.dirname(destination);
     const firstCreated = await mkdir(parent, { recursive: true, mode: 0o755 });
-    if (firstCreated && recovery) {
+    if (firstCreated) {
       let created = parent;
       while (created !== firstCreated) {
         recovery.artifactDirectories.push(path.relative(workspace, created));
@@ -253,7 +252,7 @@ async function createConflictArtifacts(
     await rename(source, destination);
     const reject = path.relative(workspace, destination);
     rejectArtifacts.push(reject);
-    recovery?.artifactFiles.push(reject);
+    recovery.artifactFiles.push(reject);
   }
 
   return {
@@ -268,21 +267,16 @@ export async function applyPatch(
   nextCommit: string,
   preparedPaths: readonly PreparedPatchPath[],
   gitRunner: GitRunner,
-  recovery?: PatchRecovery,
+  recovery: PatchRecovery,
 ): Promise<PatchApplicationResult> {
   const replacement = preparedPaths.find(({ replacesDirectory }) => replacesDirectory);
-  if (replacement && !recovery) {
-    throw new Error(
-      `Directory-to-file replacement at ${replacement.path} requires update recovery.`,
-    );
-  }
   const commonArguments = ["--binary", "--whitespace=nowarn", patchFile];
   const check = await gitRunner(["apply", "--check", "--index", ...commonArguments], {
     allowFailure: true,
   });
 
   if (check.code === 0) {
-    if (recovery) recovery.mode = "index";
+    recovery.mode = "index";
     await gitRunner(["apply", "--index", ...commonArguments]);
     await unstageForReview(workspace, preparedPaths, gitRunner);
     for (const prepared of preparedPaths) {
@@ -304,9 +298,6 @@ export async function applyPatch(
       alreadyApplied: false,
       hadConflicts: false,
       rejectArtifacts: [],
-      stagedPaths: preparedPaths
-        .filter(({ isGitlink }) => isGitlink)
-        .map(({ path: relativePath }) => relativePath),
     };
   }
 
@@ -319,7 +310,6 @@ export async function applyPatch(
       alreadyApplied: true,
       hadConflicts: false,
       rejectArtifacts: [],
-      stagedPaths: [],
     };
   }
 
@@ -329,7 +319,7 @@ export async function applyPatch(
       `Cannot safely apply the directory-to-file replacement at ${replacement.path}. Resolve the patch conflict before retrying.`,
     );
   }
-  if (recovery) recovery.mode = "reject";
+  recovery.mode = "reject";
   const result = await gitRunner(["apply", "--reject", ...commonArguments], { allowFailure: true });
   const hasGitlink = preparedPaths.some(({ isGitlink }) => isGitlink);
   if (result.code === 0 && !hasGitlink) {
@@ -344,7 +334,6 @@ export async function applyPatch(
       alreadyApplied: false,
       hadConflicts: false,
       rejectArtifacts: [],
-      stagedPaths: [],
     };
   }
 
@@ -373,7 +362,6 @@ export async function applyPatch(
     hadConflicts: true,
     conflictArtifact: artifacts.fullPatch,
     rejectArtifacts: [artifacts.fullPatch, ...artifacts.rejectArtifacts],
-    stagedPaths: [],
     ...(diagnostic ? { diagnostic } : {}),
   };
 }

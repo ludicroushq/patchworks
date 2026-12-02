@@ -6,7 +6,6 @@ import { createGitRunner } from "../core/git.js";
 import type { CommandResult, GitRunner } from "../core/git.js";
 import { readPatchworksConfig } from "./config.js";
 import { buildPullRequestBody, toCommitUrl, toCompareUrl } from "./github.js";
-import { applyPatch, preparePatchPaths } from "./patch.js";
 import type { PatchApplicationResult } from "./patch.js";
 import { beginUpdateTransaction } from "./recovery.js";
 import {
@@ -15,10 +14,6 @@ import {
   listChangedFiles,
   listStagedFiles,
 } from "./status.js";
-
-export type { CommandResult, GitRunner } from "../core/git.js";
-export type { PatchworksConfig } from "./config.js";
-export { buildPullRequestBody, parseGithubSlug, toCommitUrl, toCompareUrl } from "./github.js";
 
 const PATCH_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
 
@@ -123,7 +118,7 @@ function emptyResult(commit: string): PatchworksResult {
   };
 }
 
-export type PatchworksStatus = "up-to-date" | "updated" | "conflicts";
+type PatchworksStatus = "up-to-date" | "updated" | "conflicts";
 
 export type PatchworksResult = {
   status: PatchworksStatus;
@@ -142,40 +137,12 @@ export type PatchworksResult = {
   warnings: string[];
 };
 
-type PatchworksDependencies = {
-  gitRunner: GitRunner;
-};
-
-export type PatchworksRunOptions = Partial<PatchworksDependencies> & {
+export type PatchworksRunOptions = {
+  gitRunner?: GitRunner;
+  onProgress?: (message: string) => void;
   workspace?: string;
   rebase?: boolean;
-  /** @deprecated Updates are intentionally left in the working tree. */
-  commit?: boolean;
-  /** @deprecated The CLI never pushes repository changes. */
-  push?: boolean;
-  /** @deprecated Pull requests are managed by the GitHub Action. */
-  createPr?: boolean;
 };
-
-export async function applyPatchSafely(
-  patchFile: string,
-  gitRunner: GitRunner,
-  options: {
-    workspace?: string;
-    nextCommit?: string;
-    patchPaths?: string[];
-  } = {},
-): Promise<PatchApplicationResult> {
-  const workspace = initialWorkspace(options.workspace);
-  const nextCommit = options.nextCommit ?? "manual-conflict";
-  const preparedPaths = await preparePatchPaths(
-    workspace,
-    options.patchPaths ?? [],
-    nextCommit,
-    gitRunner,
-  );
-  return applyPatch(workspace, patchFile, nextCommit, preparedPaths, gitRunner);
-}
 
 function gitlinkPathsFromRawDiff(output: string): Set<string> {
   const records = output.split("\0");
@@ -214,8 +181,9 @@ async function planUpdate(
   gitRunner: GitRunner,
   allowRebase: boolean,
   trackTemporaryRef: (reference: string) => void,
+  onProgress: PatchworksRunOptions["onProgress"],
 ): Promise<UpdatePlan | { currentCommit: string }> {
-  console.log(`Running Patchworks update from ${workspace}`);
+  onProgress?.(`Running Patchworks update from ${workspace}`);
   const configFile = await readPatchworksConfig(workspace);
   const config = configFile.config;
   const templateBranch = config.template.branch ?? "main";
@@ -230,9 +198,9 @@ async function planUpdate(
     );
   }
 
-  console.log(`Template repository: ${templateRepo} (branch ${JSON.stringify(templateBranch)})`);
-  console.log(`Current template commit: ${currentCommit.slice(0, 12)}`);
-  console.log("Fetching template history...");
+  onProgress?.(`Template repository: ${templateRepo} (branch ${JSON.stringify(templateBranch)})`);
+  onProgress?.(`Current template commit: ${currentCommit.slice(0, 12)}`);
+  onProgress?.("Fetching template history...");
 
   const refSuffix = `${process.pid}-${randomUUID()}`;
   const templateRef = `refs/patchworks/template-${refSuffix}`;
@@ -265,7 +233,7 @@ async function planUpdate(
   }
 
   if (currentCommit === tip) {
-    console.log("Repository already matches the latest template commit.");
+    onProgress?.("Repository already matches the latest template commit.");
     return { currentCommit };
   }
 
@@ -287,7 +255,7 @@ async function planUpdate(
       `Unable to determine the next first-parent template commit after ${currentCommit}`,
     );
   }
-  console.log(
+  onProgress?.(
     `${rebased ? "Rebasing template history" : "Next template commit"}: ${currentCommit.slice(0, 12)} -> ${nextCommit.slice(0, 12)}`,
   );
 
@@ -380,11 +348,6 @@ async function describePreparedUpdate(
     rebased,
   });
 
-  console.log(
-    hadConflicts
-      ? "Patchworks prepared the update with conflicts that require review."
-      : "Patchworks update prepared successfully.",
-  );
   return {
     status: hadConflicts ? "conflicts" : "updated",
     hasChanges: changedFiles.length > 0,
@@ -406,6 +369,7 @@ async function describePreparedUpdate(
 export async function runPatchworksUpdate(
   options: PatchworksRunOptions = {},
 ): Promise<PatchworksResult> {
+  const { onProgress } = options;
   const { workspace, gitRunner } = await repositoryRoot(
     initialWorkspace(options.workspace),
     options.gitRunner,
@@ -419,11 +383,17 @@ export async function runPatchworksUpdate(
       gitRunner,
       options.rebase ?? false,
       transaction.trackTemporaryRef,
+      onProgress,
     );
     if ("nextCommit" in plan) {
       const patchResult = await transaction.prepareAndApplyPatch(plan);
       await transaction.recordConfig(plan.configFile, plan.nextCommit);
       result = await describePreparedUpdate(plan, patchResult, gitRunner);
+      onProgress?.(
+        result.hadConflicts
+          ? "Patchworks prepared the update with conflicts that require review."
+          : "Patchworks update prepared successfully.",
+      );
     } else {
       result = emptyResult(plan.currentCommit);
     }

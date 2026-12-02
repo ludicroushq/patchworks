@@ -79,11 +79,11 @@ describe("patch path safety", () => {
       .mockResolvedValueOnce(result(1))
       .mockResolvedValueOnce(result(0));
 
-    await expect(applyPatch(workspace, patchFile, commit, [], runner)).resolves.toEqual({
+    const recovery = { artifactFiles: [], artifactDirectories: [] };
+    await expect(applyPatch(workspace, patchFile, commit, [], runner, recovery)).resolves.toEqual({
       alreadyApplied: false,
       hadConflicts: false,
       rejectArtifacts: [],
-      stagedPaths: [],
     });
     expect(runner).toHaveBeenCalledTimes(3);
   });

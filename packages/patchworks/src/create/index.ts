@@ -15,10 +15,6 @@ import {
   validateBranch,
 } from "./template.js";
 
-export { buildPatchworksWorkflow } from "./control-files.js";
-export { createPatchworksCommitEnv } from "./git.js";
-export { inferRepositoryName, validateRepository } from "./repository-input.js";
-
 export type CreateRepositoryOptions = {
   branch?: string;
   destination: string;

@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createGitRunner } from "../../src/core/git.js";
@@ -28,11 +28,13 @@ afterEach(async () => {
 describe("Patchworks update integration", () => {
   async function directoryReplacement() {
     const { template, project } = await fixture();
-    for (const repository of [template, project]) {
-      await mkdir(path.join(repository, "item", "nested"), { recursive: true });
-      await writeFile(path.join(repository, "item", "nested", "child"), "original\n");
-      await writeFile(path.join(repository, ".gitignore"), "*.local\n");
-    }
+    await Promise.all(
+      [template, project].map(async (repository) => {
+        await mkdir(path.join(repository, "item", "nested"), { recursive: true });
+        await writeFile(path.join(repository, "item", "nested", "child"), "original\n");
+        await writeFile(path.join(repository, ".gitignore"), "*.local\n");
+      }),
+    );
     const current = await commitAll(template, "template: tracked directory");
     await writePatchworksConfig(project, template, current);
     await commitAll(project, "project: tracked directory");
@@ -137,8 +139,10 @@ describe("Patchworks update integration", () => {
     const secondCommit = await commitAll(repositories.template, "template: version two");
 
     const remotesBefore = await git(repositories.project, "remote");
+    const progress: string[] = [];
     const result = await runPatchworksUpdate({
       workspace: repositories.project,
+      onProgress: (message) => progress.push(message),
     });
 
     expect(await readFile(path.join(repositories.project, "hello.txt"), "utf8")).toBe(
@@ -154,6 +158,14 @@ describe("Patchworks update integration", () => {
     });
     expect(result.changedFiles).toEqual([".patchworks.json", "hello.txt"]);
     expect(result.prBody).toContain("template: version two");
+    expect(progress).toEqual([
+      `Running Patchworks update from ${await realpath(repositories.project)}`,
+      `Template repository: ${repositories.template} (branch "main")`,
+      `Current template commit: ${repositories.firstCommit.slice(0, 12)}`,
+      "Fetching template history...",
+      `Next template commit: ${repositories.firstCommit.slice(0, 12)} -> ${secondCommit.slice(0, 12)}`,
+      "Patchworks update prepared successfully.",
+    ]);
     expect(await git(repositories.project, "remote")).toBe(remotesBefore);
     expect(
       await git(repositories.project, "for-each-ref", "--format=%(refname)", "refs/patchworks"),
@@ -167,9 +179,11 @@ describe("Patchworks update integration", () => {
     const previousBytes = Buffer.from([0, 1, 255]);
     const updatedBytes = Buffer.from([0, 2, 128]);
     const addedBytes = Buffer.from([0, 3, 254]);
-    for (const repository of [template, project]) {
-      await writeFile(path.join(repository, tracked), previousBytes);
-    }
+    await Promise.all(
+      [template, project].map((repository) =>
+        writeFile(path.join(repository, tracked), previousBytes),
+      ),
+    );
     const currentCommit = await commitAll(template, "add unusual tracked filename");
     await writePatchworksConfig(project, template, currentCommit);
     await commitAll(project, "track the corresponding template commit");
@@ -239,9 +253,16 @@ describe("Patchworks update integration", () => {
     await writeFile(path.join(repositories.project, "hello.txt"), "downstream edit\n", "utf8");
     await commitAll(repositories.project, "downstream edit");
 
-    const result = await runPatchworksUpdate({ workspace: repositories.project });
+    const progress: string[] = [];
+    const result = await runPatchworksUpdate({
+      workspace: repositories.project,
+      onProgress: (message) => progress.push(message),
+    });
     expect(result.status).toBe("conflicts");
     expect(result.hadConflicts).toBe(true);
+    expect(progress.at(-1)).toBe(
+      "Patchworks prepared the update with conflicts that require review.",
+    );
     expect(result.rejectFiles).toContain(`.patchworks-rejects/${secondCommit}/files/hello.txt.rej`);
     expect(result.rejectFiles).toContain(`.patchworks-rejects/${secondCommit}/template.patch`);
     expect(
@@ -250,10 +271,10 @@ describe("Patchworks update integration", () => {
         "utf8",
       ),
     ).toContain("upstream edit");
-    const config = JSON.parse(
+    const config: unknown = JSON.parse(
       await readFile(path.join(repositories.project, ".patchworks.json"), "utf8"),
-    ) as { commit: string };
-    expect(config.commit).toBe(secondCommit);
+    );
+    expect(config).toMatchObject({ commit: secondCommit });
   });
 
   it("moves ignored reject files into a visible conflict directory", async () => {
@@ -390,10 +411,10 @@ describe("Patchworks update integration", () => {
 
     const result = await runPatchworksUpdate({ workspace: repositories.project });
     expect(result.workflowChanges).toBe(true);
-    const config = JSON.parse(
+    const config: unknown = JSON.parse(
       await readFile(path.join(repositories.project, ".patchworks.json"), "utf8"),
-    ) as { template: { repository: string } };
-    expect(config.template.repository).toBe(repositories.template);
+    );
+    expect(config).toMatchObject({ template: { repository: repositories.template } });
     expect(result.changedFiles).not.toContain(".patchworks.json.rej");
   });
 });

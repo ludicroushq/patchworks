@@ -105,7 +105,7 @@ export async function beginUpdateTransaction(workspace: string, gitRunner: GitRu
     async prepareAndApplyPatch(patch: UpdatePatch): Promise<PatchApplicationResult> {
       const { diff, gitlinkPaths, nextCommit, patchPaths } = patch;
       if (diff.length === 0) {
-        return { alreadyApplied: false, hadConflicts: false, rejectArtifacts: [], stagedPaths: [] };
+        return { alreadyApplied: false, hadConflicts: false, rejectArtifacts: [] };
       }
 
       temporaryDirectory = await mkdtemp(path.join(tmpdir(), "patchworks-"));

@@ -3,15 +3,8 @@ import chalk from "chalk";
 import { createInterface } from "node:readline/promises";
 
 import { version } from "../../package.json";
-import { createRepository, inferRepositoryName } from "../create/index.js";
-
-export {
-  buildPatchworksWorkflow,
-  createPatchworksCommitEnv,
-  createRepository,
-  inferRepositoryName,
-  validateRepository,
-} from "../create/index.js";
+import { createRepository } from "../create/index.js";
+import { inferRepositoryName } from "../create/repository-input.js";
 
 async function promptForDestination(defaultName: string): Promise<string | null> {
   const readline = createInterface({

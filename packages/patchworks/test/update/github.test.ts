@@ -4,7 +4,7 @@ import {
   parseGithubSlug,
   toCommitUrl,
   toCompareUrl,
-} from "../../src/update/index";
+} from "../../src/update/github.js";
 
 describe("parseGithubSlug", () => {
   it("handles https urls", () => {

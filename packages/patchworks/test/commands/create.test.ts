@@ -17,13 +17,10 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { version as packageVersion } from "../../package.json";
-import {
-  buildPatchworksWorkflow,
-  createPatchworksCommitEnv,
-  createRepository,
-  inferRepositoryName,
-  validateRepository,
-} from "../../src/create/index";
+import { buildPatchworksWorkflow } from "../../src/create/control-files.js";
+import { createPatchworksCommitEnv } from "../../src/create/git.js";
+import { createRepository } from "../../src/create/index.js";
+import { inferRepositoryName, validateRepository } from "../../src/create/repository-input.js";
 
 async function run(executable: string, args: string[], cwd: string): Promise<string> {
   return await new Promise((resolve, reject) => {
@@ -386,12 +383,9 @@ describe("createRepository", () => {
     );
     expect([...(await readFile(path.join(destination, "binary.dat")))]).toEqual([0, 1, 2, 255]);
 
-    const config = JSON.parse(
+    const config: unknown = JSON.parse(
       await readFile(path.join(destination, ".patchworks.json"), "utf8"),
-    ) as {
-      commit: string;
-      template: { branch: string; repository: string };
-    };
+    );
     expect(config).toMatchObject({
       commit: templateCommit,
       template: { branch: "main", repository: template },
