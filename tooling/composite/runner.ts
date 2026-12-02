@@ -2,6 +2,7 @@ import { chmod, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { data, Evaluator, Lexer, Parser } from "@actions/expressions";
 import assert from "node:assert/strict";
+import { isRecord } from "./validation";
 
 export const repository = "fixtures/patchworks-project";
 export const serverUrl = "https://patchworks-fixture.invalid";
@@ -24,11 +25,57 @@ type Step = {
   shell?: string;
   "working-directory"?: string;
 };
-export type Action = {
+type Action = {
   inputs: Record<string, { default?: string }>;
   outputs: Record<string, { value: string }>;
-  runs: { using: string; steps: Step[] };
+  runs: { using: "composite"; steps: Step[] };
 };
+
+function isRecordOf<T>(
+  value: unknown,
+  isEntry: (entry: unknown) => entry is T,
+): value is Record<string, T> {
+  return isRecord(value) && Object.values(value).every(isEntry);
+}
+
+function isInput(value: unknown): value is Action["inputs"][string] {
+  return isRecord(value) && (!("default" in value) || typeof value.default === "string");
+}
+
+function isOutput(value: unknown): value is Action["outputs"][string] {
+  return isRecord(value) && typeof value.value === "string";
+}
+
+function isScalars(value: unknown): value is Scalars {
+  return isRecordOf(
+    value,
+    (item) => typeof item === "string" || typeof item === "boolean" || typeof item === "number",
+  );
+}
+
+function isStep(value: unknown): value is Step {
+  return (
+    isRecord(value) &&
+    typeof value.name === "string" &&
+    ["id", "if", "uses", "run", "shell", "working-directory"].every(
+      (key) => !(key in value) || typeof value[key] === "string",
+    ) &&
+    (!("with" in value) || isScalars(value.with)) &&
+    (!("env" in value) || isScalars(value.env))
+  );
+}
+
+export function parseAction(source: string): Action {
+  const action: unknown = Bun.YAML.parse(source);
+  assert.ok(isRecord(action), "Expected an Action definition");
+  const { inputs, outputs, runs } = action;
+  assert.ok(isRecordOf(inputs, isInput), "Invalid composite Action inputs");
+  assert.ok(isRecordOf(outputs, isOutput), "Invalid composite Action outputs");
+  assert.ok(isRecord(runs) && runs.using === "composite", "Expected a composite Action");
+  const { steps } = runs;
+  assert.ok(Array.isArray(steps) && steps.every(isStep), "Invalid composite Action steps");
+  return { inputs, outputs, runs: { using: runs.using, steps } };
+}
 
 export async function run(command: string[], cwd: string, env: NodeJS.ProcessEnv) {
   const child = Bun.spawn(command, { cwd, env, stderr: "pipe", stdout: "pipe" });
@@ -77,7 +124,8 @@ export async function createEnvironment(root: string): Promise<NodeJS.ProcessEnv
 function evaluate(expression: string, context: object): data.ExpressionData {
   const { tokens } = new Lexer(expression).lex();
   const tree = new Parser(tokens, Object.keys(context), []).parse();
-  const dictionary = JSON.parse(JSON.stringify(context), data.reviver) as data.Dictionary;
+  const dictionary: unknown = JSON.parse(JSON.stringify(context), data.reviver);
+  assert.ok(dictionary instanceof data.Dictionary, "Expected an Actions expression dictionary");
   return new Evaluator(tree, dictionary).evaluate();
 }
 
@@ -133,6 +181,7 @@ export async function runComposite(
   await mkdir(workspace, { recursive: true });
   await writeFile(summaryFile, "");
 
+  const steps: Record<string, { outputs: Outputs }> = {};
   const context = {
     inputs: {
       ...Object.fromEntries(
@@ -154,7 +203,7 @@ export async function runComposite(
       event: { repository: { default_branch: base } },
     },
     env: { GITHUB_TOKEN: env.GITHUB_TOKEN },
-    steps: {} as Record<string, { outputs: Outputs }>,
+    steps,
   };
 
   const executed: string[] = [];
@@ -221,7 +270,7 @@ export async function runComposite(
       },
     );
     if (step.id) {
-      context.steps[step.id] = { outputs: readOutputs(await readFile(outputFile, "utf8")) };
+      steps[step.id] = { outputs: readOutputs(await readFile(outputFile, "utf8")) };
     }
     if (result.code !== 0) {
       failure = { step: stepName, stdout: result.stdout, stderr: result.stderr };

@@ -3,6 +3,7 @@ import { mkdtemp, open, readFile, realpath, rm, stat, unlink, writeFile } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { isErrnoException } from "../core/filesystem.js";
 import { createGitRunner, type CommandResult, type GitRunner } from "../core/git.js";
 import { readPatchworksConfig, replacePatchworksConfig, writePatchworksConfig } from "./config.js";
 import { buildPullRequestBody, toCommitUrl, toCompareUrl } from "./github.js";
@@ -72,18 +73,22 @@ async function acquireRunLock(
       return async () => {
         try {
           const contents = await readFile(lockPath, "utf8");
-          const parsed = JSON.parse(contents) as { token?: string };
-          if (parsed.token === token) {
+          const parsed: unknown = JSON.parse(contents);
+          if (parsed === null) {
+            // Preserve the cleanup diagnostic for a lock replaced with JSON null.
+            throw new TypeError("Cannot read properties of null (reading 'token')");
+          }
+          if (typeof parsed === "object" && "token" in parsed && parsed.token === token) {
             await unlink(lockPath);
           }
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          if (!isErrnoException(error) || error.code !== "ENOENT") {
             throw error;
           }
         }
       };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      if (!isErrnoException(error) || error.code !== "EEXIST") {
         throw error;
       }
 

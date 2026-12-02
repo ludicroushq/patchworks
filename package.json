@@ -1,24 +1,15 @@
 {
   "name": "@patchworks/repo",
   "private": true,
-  "type": "module",
-  "packageManager": "bun@1.4.4",
-  "engines": {
-    "bun": ">=1.4.4",
-    "node": ">=24.22.2"
-  },
   "workspaces": [
     "packages/*",
     "docs"
   ],
-  "overrides": {
-    "postcss": "8.5.21",
-    "sharp": "0.35.3"
-  },
+  "type": "module",
   "scripts": {
     "build": "bun run --filter patchworks build && bun run --filter @patchworks/docs build",
     "changeset": "changeset",
-    "check": "bun run --sequential lint format:check typecheck build test:coverage verify:package knip",
+    "check": "bun run --sequential typecheck lint format:check build test:coverage verify:package knip",
     "clean": "bun run --filter patchworks --filter @patchworks/docs clean && rm -rf node_modules packages/*/node_modules docs/node_modules coverage",
     "dev": "bun run --parallel --filter patchworks --filter @patchworks/docs dev",
     "dev:docs": "bun run --filter @patchworks/docs dev",
@@ -32,8 +23,8 @@
     "typecheck": "bun run --filter patchworks --filter @patchworks/docs typecheck && tsc -p action && tsc -p tsconfig.json",
     "version": "changeset version && bun install",
     "test:package": "bun run --filter patchworks build && bun run verify:package",
-    "format": "oxfmt --write action tooling packages/patchworks/src packages/patchworks/test docs/src vitest.config.ts",
-    "format:check": "oxfmt --check action tooling packages/patchworks/src packages/patchworks/test docs/src vitest.config.ts",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
     "knip": "knip",
     "verify:package": "bun tooling/package-artifacts.ts"
   },
@@ -53,5 +44,14 @@
     "tsdown": "^0.21.10",
     "typescript": "^6.0.3",
     "vitest": "4.1.10"
-  }
+  },
+  "overrides": {
+    "postcss": "8.5.21",
+    "sharp": "0.35.3"
+  },
+  "engines": {
+    "bun": ">=1.4.4",
+    "node": ">=24.22.2"
+  },
+  "packageManager": "bun@1.4.4"
 }

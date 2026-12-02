@@ -3,7 +3,7 @@ import { mkdir, open } from "node:fs/promises";
 import path from "node:path";
 
 import { version } from "../../package.json";
-import { isErrnoException, pathState } from "./filesystem.js";
+import { isErrnoException, pathState } from "../core/filesystem.js";
 import { runGit } from "./git.js";
 
 const CONFIG_PATH = ".patchworks.json";

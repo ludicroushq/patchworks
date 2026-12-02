@@ -10,13 +10,14 @@ import {
   workflowFile,
 } from "./fixture";
 import {
-  type Action,
   createEnvironment,
   customToken,
   defaultToken,
   git,
+  parseAction,
   runComposite,
 } from "./runner";
+import { isRecord, isStringArray } from "./validation";
 
 type Fixture = Awaited<ReturnType<typeof createFixture>>;
 type Result = Awaited<ReturnType<typeof runComposite>>;
@@ -72,7 +73,8 @@ async function checkPublication(fixture: Fixture, result: Result) {
       `Patchworks: sync ${fixture.current.slice(0, 7)} -> ${fixture.next.slice(0, 7)}`,
     ].join("\n"),
   );
-  const config = JSON.parse(await show(`${head}:.patchworks.json`)) as { commit: string };
+  const config: unknown = JSON.parse(await show(`${head}:.patchworks.json`));
+  assert.ok(isRecord(config), "Expected a Patchworks config object");
   assert.equal(config.commit, fixture.next);
   return { pull, head };
 }
@@ -87,10 +89,7 @@ export async function verifyComposite(
   tarball: string,
   fixtureRoot: string,
 ): Promise<void> {
-  const action = Bun.YAML.parse(
-    await readFile(join(repositoryRoot, "action.yml"), "utf8"),
-  ) as Action;
-  assert.equal(action.runs.using, "composite");
+  const action = parseAction(await readFile(join(repositoryRoot, "action.yml"), "utf8"));
   await mkdir(fixtureRoot, { recursive: true });
   const root = await realpath(fixtureRoot);
   const environment = await createEnvironment(root);
@@ -178,8 +177,8 @@ export async function verifyComposite(
       assert.equal(result.outputs["had-conflicts"], "true");
       assert.equal(result.outputs["permission-check"], "custom-token");
       const rejectRoot = `.patchworks-rejects/${fixture.next}/`;
-      const rejectFiles = JSON.parse(result.outputs["reject-files-json"] ?? "null") as string[];
-      assert.ok(Array.isArray(rejectFiles) && rejectFiles.length > 0);
+      const rejectFiles: unknown = JSON.parse(result.outputs["reject-files-json"] ?? "null");
+      assert.ok(isStringArray(rejectFiles) && rejectFiles.length > 0);
       assert.equal(result.outputs["reject-files"], rejectFiles.join("\n"));
       const tree = await git(fixture.remote, fixture.env, "ls-tree", "-r", "--name-only", head);
       assert.deepEqual(
@@ -263,10 +262,10 @@ export async function verifyComposite(
         const competitor = transport.find(({ command }) => command === "competing push");
         const push = transport.find(({ command }) => command === "push");
         assert.equal(competitor?.code, 0, result.failure?.stderr);
-        assert.ok(push && push.code !== 0, JSON.stringify(transport));
-        assert.match(push.stderr ?? "", /stale info/);
+        assert.ok(push?.command === "push" && push.code !== 0, JSON.stringify(transport));
+        assert.match(push.stderr, /stale info/);
         assert.ok(
-          push.args?.includes(`--force-with-lease=${branchRef}:${fixture.mergedHead ?? ""}`),
+          push.args.includes(`--force-with-lease=${branchRef}:${fixture.mergedHead ?? ""}`),
         );
         assert.equal(await fixture.readRef(), fixture.competingCommit);
         assert.equal(fixture.pulls.length, 0);

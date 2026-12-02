@@ -3,6 +3,7 @@ import { lstat, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import process from "node:process";
+import { isErrnoException } from "../core/filesystem.js";
 
 const MAX_CONFIG_BYTES = 1024 * 1024;
 
@@ -52,17 +53,7 @@ function validateRepository(repository: string): void {
   }
 }
 
-export function parsePatchworksConfig(raw: string): PatchworksConfig {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Unable to parse .patchworks.json. Ensure it is valid JSON. ${detail}`, {
-      cause: error,
-    });
-  }
-
+function assertPatchworksConfig(value: unknown): asserts value is PatchworksConfig {
   if (!isRecord(value)) {
     throw new Error(".patchworks.json must contain a JSON object");
   }
@@ -90,8 +81,21 @@ export function parsePatchworksConfig(raw: string): PatchworksConfig {
   if (version !== undefined && typeof version !== "string") {
     throw new Error("version must be a string when provided");
   }
+}
 
-  return value as PatchworksConfig;
+export function parsePatchworksConfig(raw: string): PatchworksConfig {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Unable to parse .patchworks.json. Ensure it is valid JSON. ${detail}`, {
+      cause: error,
+    });
+  }
+
+  assertPatchworksConfig(value);
+  return value;
 }
 
 export async function readPatchworksConfig(
@@ -102,8 +106,7 @@ export async function readPatchworksConfig(
   try {
     fileStat = await lstat(configPath);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
+    if (isErrnoException(error) && error.code === "ENOENT") {
       throw new Error(`.patchworks.json not found at ${configPath}. Cannot continue.`, {
         cause: error,
       });

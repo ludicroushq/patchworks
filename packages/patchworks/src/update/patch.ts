@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { copyFile, lstat, mkdir, readdir, rename } from "node:fs/promises";
 import path from "node:path";
+import { pathState } from "../core/filesystem.js";
 import type { GitRunner } from "../core/git.js";
 
 export type PreparedPatchPath = {
@@ -24,17 +25,6 @@ export type PatchApplicationResult = {
   stagedPaths: string[];
   diagnostic?: string;
 };
-
-export async function pathState(filePath: string) {
-  try {
-    return await lstat(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return null;
-    }
-    throw error;
-  }
-}
 
 export function resolveSafePath(workspace: string, relativePath: string): string {
   if (!relativePath || path.isAbsolute(relativePath)) {

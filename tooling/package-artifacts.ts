@@ -7,8 +7,6 @@ import { verifyComposite } from "./composite/index.js";
 interface PackageJson {
   bin?: Record<string, string>;
   dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-  files?: string[];
   main?: string;
   module?: string;
   name: string;
@@ -39,8 +37,52 @@ function invariant(condition: unknown, message: string): asserts condition {
   }
 }
 
-async function readJson<T>(filePath: string): Promise<T> {
-  return JSON.parse(await readFile(filePath, "utf8")) as T;
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return isObject(value) && Object.values(value).every((entry) => typeof entry === "string");
+}
+
+function isPackageManifest(value: unknown): value is PackageJson {
+  return (
+    isObject(value) &&
+    typeof value.name === "string" &&
+    typeof value.version === "string" &&
+    (value.private === undefined || typeof value.private === "boolean") &&
+    (value.bin === undefined || isStringRecord(value.bin)) &&
+    (value.dependencies === undefined || isStringRecord(value.dependencies)) &&
+    [value.main, value.module, value.types].every(
+      (entry) => entry === undefined || typeof entry === "string",
+    )
+  );
+}
+
+function parseManifest(text: string, label: string): PackageJson {
+  const value: unknown = JSON.parse(text);
+  invariant(isPackageManifest(value), `Invalid package manifest: ${label}`);
+  return value;
+}
+
+function isPackResult(value: unknown): value is PackResult {
+  return (
+    isObject(value) &&
+    typeof value.filename === "string" &&
+    basename(value.filename) === value.filename &&
+    typeof value.name === "string" &&
+    typeof value.version === "string" &&
+    Array.isArray(value.files) &&
+    value.files.every((file: unknown) => isObject(file) && typeof file.path === "string")
+  );
+}
+
+async function verifyReport(file: string, status: string, commit: string): Promise<void> {
+  const report: unknown = JSON.parse(await readFile(file, "utf8"));
+  invariant(
+    isObject(report) && report.status === status && report.nextCommit === commit,
+    `Packed CLI did not report ${status} at ${commit}`,
+  );
 }
 
 async function run(
@@ -75,7 +117,8 @@ async function discoverPackages(): Promise<PublishedPackage[]> {
       .filter((entry) => entry.isDirectory())
       .map(async (entry) => {
         const directory = join(packagesRoot, entry.name);
-        const manifest = await readJson<PackageJson>(join(directory, "package.json"));
+        const file = join(directory, "package.json");
+        const manifest = parseManifest(await readFile(file, "utf8"), file);
         return { directory, manifest };
       }),
   );
@@ -108,9 +151,12 @@ async function packPackage(packageInfo: PublishedPackage, tarballDirectory: stri
     ],
     repositoryRoot,
   );
-  const result = (JSON.parse(stdout) as PackResult[])[0];
-
-  invariant(result, `npm pack returned no metadata for ${packageInfo.manifest.name}`);
+  const data: unknown = JSON.parse(stdout);
+  const result: unknown = Array.isArray(data) && data.length === 1 ? data[0] : undefined;
+  invariant(
+    isPackResult(result),
+    `npm pack returned invalid metadata for ${packageInfo.manifest.name}`,
+  );
   invariant(result.name === packageInfo.manifest.name, `Packed unexpected package ${result.name}`);
   invariant(
     result.version === packageInfo.manifest.version,
@@ -138,7 +184,7 @@ async function packPackage(packageInfo: PublishedPackage, tarballDirectory: stri
     ["tar", "-xOf", tarball, "package/package.json"],
     repositoryRoot,
   );
-  const packedManifest = JSON.parse(packedManifestText) as PackageJson;
+  const packedManifest = parseManifest(packedManifestText, tarball);
   invariant(
     JSON.stringify(packedManifest.dependencies ?? {}) ===
       JSON.stringify(packageInfo.manifest.dependencies ?? {}),
@@ -184,11 +230,7 @@ async function verifyCreateAndUpdate(executable: string, directory: string) {
       GITHUB_WORKSPACE: project,
     });
   await update();
-  const result = await readJson<{ status: string; nextCommit: string }>(report);
-  invariant(
-    result.status === "updated" && result.nextCommit === nextCommit,
-    "Packed CLI update did not advance tracking",
-  );
+  await verifyReport(report, "updated", nextCommit);
   invariant(
     (await readFile(join(project, "sample.txt"), "utf8")) === "version two\n",
     "Packed CLI update did not apply the template diff",
@@ -224,11 +266,7 @@ async function verifyCreateAndUpdate(executable: string, directory: string) {
     "Review prepared update",
   );
   await update();
-  const rerun = await readJson<{ status: string; nextCommit: string }>(report);
-  invariant(
-    rerun.status === "up-to-date" && rerun.nextCommit === nextCommit,
-    "Packed CLI rerun did not report up to date",
-  );
+  await verifyReport(report, "up-to-date", nextCommit);
   invariant(
     (await git(project, "status", "--porcelain")) === "",
     "Packed CLI rerun changed the worktree",

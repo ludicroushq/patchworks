@@ -170,7 +170,7 @@ other hosts use their own ambient Git credentials and never receive the token.
 | `next-commit` | Template commit prepared by the update |
 | `pull-request-url` | Existing or newly created update pull-request URL |
 | `pull-request-number` | Number returned for a newly created pull request |
-| `pull-request-operation` | `created` when the publish step confirms the update pull request |
+| `pull-request-operation` | `created` when the publish step confirms the update pull request, or `none` when the prepared tree matches the base |
 | `permission-check` | `custom-token`, `not-verifiable`, `not-needed`, `unknown`, or `missing-token` |
 
 `has-changes`, `has-rejects`, `had-conflicts`, `workflow-changes`, and the

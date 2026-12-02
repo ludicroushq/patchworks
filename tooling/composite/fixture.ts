@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { base, branch, git, repository, run, serverUrl } from "./runner";
+import { isRecord, isStringArray } from "./validation";
 
 export const branchRef = `refs/heads/${branch}`;
 export const pullUrl = `${serverUrl}/${repository}/pull/7`;
@@ -17,7 +18,27 @@ type FixtureOptions = {
 };
 
 type PullRequest = { head: string; base: string; title: string; body: string };
-type TransportEvent = { command: string; code: number; args?: string[]; stderr?: string };
+type TransportEvent =
+  | { command: "competing push"; code: number }
+  | { command: "push" | "ls-remote"; code: number | null; args: string[]; stderr: string };
+
+function parseTransportEvent(line: string): TransportEvent {
+  const event: unknown = JSON.parse(line);
+  assert.ok(isRecord(event), `Invalid fixture Git transport event: ${line}`);
+  const { command, code, args, stderr } = event;
+  if (command === "competing push") {
+    assert.ok(typeof code === "number", `Invalid fixture Git transport code: ${line}`);
+    return { ...event, command, code };
+  }
+  assert.ok(
+    (command === "push" || command === "ls-remote") &&
+      (typeof code === "number" || code === null) &&
+      isStringArray(args) &&
+      typeof stderr === "string",
+    `Invalid fixture Git transport event: ${line}`,
+  );
+  return { ...event, command, code, args, stderr };
+}
 
 async function commit(cwd: string, env: NodeJS.ProcessEnv, message: string, body?: string) {
   await git(cwd, env, "add", "--all");
@@ -99,7 +120,7 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
     return (await readFile(transportLog, "utf8"))
       .split("\n")
       .filter(Boolean)
-      .map((line) => JSON.parse(line) as TransportEvent);
+      .map(parseTransportEvent);
   }
 
   const pulls: PullRequest[] = [];
@@ -135,15 +156,17 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
 
         assert.equal(request.method, "POST");
         requests.push("create pull");
-        const pull = (await request.json()) as PullRequest;
-        assert.equal(pull.head, branch);
-        assert.equal(pull.base, base);
-        assert.ok(pull.title?.trim());
-        assert.ok(pull.body?.trim());
+        const payload: unknown = await request.json();
+        assert.ok(isRecord(payload), "Expected a fixture PR object");
+        const { head, base: baseBranch, title, body } = payload;
+        assert.strictEqual(head, branch);
+        assert.strictEqual(baseBranch, base);
+        assert.ok(typeof title === "string" && title.trim(), "Expected a fixture PR title");
+        assert.ok(typeof body === "string" && body.trim(), "Expected a fixture PR body");
         assert.equal(openPull, undefined, "Unexpected duplicate PR creation");
         const sha = await readRef();
         assert.ok(sha, "The branch must be pushed before PR creation");
-        pulls.push(pull);
+        pulls.push({ ...payload, head, base: baseBranch, title, body });
         if (options.interruptPull) {
           return Response.json({ message: "Fixture PR creation unavailable" }, { status: 503 });
         }

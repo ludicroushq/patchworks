@@ -11,7 +11,11 @@
     },
     "docs": {
       "next": false,
-      "entry": ["next.config.mjs", "src/app/**/{layout,page,route}.{ts,tsx}", "src/mdx-components.tsx"]
+      "entry": [
+        "next.config.mjs",
+        "src/app/**/{layout,page,route}.{ts,tsx}",
+        "src/mdx-components.tsx"
+      ]
     }
   }
 }

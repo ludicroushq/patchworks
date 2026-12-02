@@ -573,7 +573,7 @@ export async function createUpdatePull({
       throw new Error(
         "Pull-request creation could not be confirmed. The follow-up lookup failed: " +
           (readError instanceof Error ? readError.message : String(readError)),
-        { cause: error },
+        { cause: readError },
       );
     }
     throw error;
@@ -788,6 +788,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   } catch (error) {
     throw new Error(
       `Patchworks did not produce a valid report at ${reportPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
     );
   }
 

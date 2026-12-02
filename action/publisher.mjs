@@ -276,6 +276,7 @@ export async function publishUpdate(options) {
       );
     }
   } catch (error) {
+    // The errors from Git or GitHub can contain credentials. Expose only the redacted message.
     throw new Error(errorDetail(error, secrets));
   } finally {
     rmSync(directory, { recursive: true, force: true });

@@ -1,8 +1,8 @@
 import { unlink } from "node:fs/promises";
 import path from "node:path";
 
+import { isErrnoException } from "../core/filesystem.js";
 import { assertControlPathsAvailable } from "./control-files.js";
-import { isErrnoException } from "./filesystem.js";
 import { runGit } from "./git.js";
 import { hasControlCharacters } from "./repository-input.js";
 

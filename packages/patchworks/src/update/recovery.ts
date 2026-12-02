@@ -1,8 +1,8 @@
 import { rmdir, unlink } from "node:fs/promises";
+import { isErrnoException, pathState } from "../core/filesystem.js";
 import type { GitRunner } from "../core/git.js";
 import {
   assertSafeAncestors,
-  pathState,
   resolveSafePath,
   type PatchRecovery,
   type PreparedPatchPath,
@@ -38,7 +38,7 @@ async function removeGeneratedPath(
       await unlink(target);
     }
   } catch (error) {
-    const { code } = error as NodeJS.ErrnoException;
+    const code = isErrnoException(error) ? error.code : undefined;
     if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") {
       throw error;
     }

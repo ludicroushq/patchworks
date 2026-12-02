@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readdir, rename, rm, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { isErrnoException, pathState } from "./filesystem.js";
+import { isErrnoException, pathState } from "../core/filesystem.js";
 import { hasControlCharacters } from "./repository-input.js";
 
 type Destination = {

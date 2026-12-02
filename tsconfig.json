@@ -5,17 +5,16 @@
     "declarationMap": false,
     "isolatedDeclarations": false,
     "noEmit": true,
-    "types": [
-      "bun",
-      "node",
-      "vitest/globals"
-    ]
+    "types": ["bun", "node", "vitest/globals"],
+    "allowJs": true,
+    "checkJs": true
   },
   "include": [
     "packages/*/test/**/*.ts",
     "packages/*/tsdown.config.ts",
     "packages/*/vitest.config.ts",
     "tooling/**/*.ts",
-    "vitest.config.ts"
+    "vitest.config.ts",
+    "tooling/**/*.cjs"
   ]
 }
