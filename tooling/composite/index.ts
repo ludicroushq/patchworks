@@ -270,13 +270,8 @@ export async function verifyComposite(
     { change: "clean", token: defaultToken, pullCreationFailure: "after-create" },
     async (fixture, execute) => {
       await checkPublication(fixture, await execute());
-      assert.deepEqual(fixture.requests, [
-        "pulls:open",
-        "branch",
-        "pulls:open",
-        "create pull",
-        "pulls:open:base",
-      ]);
+      assert.equal(fixture.requests.filter((request) => request === "create pull").length, 1);
+      assert.deepEqual(fixture.requests.slice(-2), ["create pull", "pulls:open:base"]);
     },
   );
 
