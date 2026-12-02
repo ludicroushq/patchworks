@@ -66,6 +66,20 @@ describe("Patchworks update integration", () => {
     expect(await readFile(ignored, "utf8")).toBe("keep\n");
   });
 
+  it("rolls back when the resulting ignore rules hide a replacement file", async () => {
+    const { project, template } = await directoryReplacement();
+    await writeFile(path.join(template, ".gitignore"), "*.local\nitem\n");
+    await git(template, "add", "--", ".gitignore");
+    await git(template, "commit", "--amend", "--no-edit");
+
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(
+      "Replacement file item is ignored by Git",
+    );
+    expect(await readFile(path.join(project, "item", "nested", "child"), "utf8")).toBe("original\n");
+    expect(await readFile(path.join(project, ".gitignore"), "utf8")).toBe("*.local\n");
+    expect(await git(project, "status", "--porcelain")).toBe("");
+  });
+
   it("stops before mutating an update when a directory replacement fails the strict check", async () => {
     const { project, template } = await directoryReplacement();
     await writeFile(path.join(template, "hello.txt"), "template edit\n");

@@ -305,6 +305,12 @@ export async function applyPatch(
   gitRunner: GitRunner,
   recovery?: PatchRecovery,
 ): Promise<PatchApplicationResult> {
+  const replacement = preparedPaths.find(({ replacesDirectory }) => replacesDirectory);
+  if (replacement && !recovery) {
+    throw new Error(
+      `Directory-to-file replacement at ${replacement.path} requires update recovery.`,
+    );
+  }
   const commonArguments = ["--binary", "--whitespace=nowarn", patchFile];
   const check = await gitRunner(
     ["apply", "--check", "--index", ...commonArguments],
@@ -315,6 +321,21 @@ export async function applyPatch(
     if (recovery) recovery.mode = "index";
     await gitRunner(["apply", "--index", ...commonArguments]);
     await unstageForReview(workspace, preparedPaths, gitRunner);
+    for (const prepared of preparedPaths) {
+      if (!prepared.replacesDirectory) continue;
+      // Check the resulting ignore rules, including changes from this patch.
+      const ignored = await gitRunner(
+        ["check-ignore", "--quiet", "--no-index", "--", `./${prepared.path}`],
+        { allowFailure: true },
+      );
+      if (ignored.code !== 1) {
+        throw new Error(
+          ignored.code === 0
+            ? `Replacement file ${prepared.path} is ignored by Git. Remove the ignore rule before retrying.`
+            : `Unable to check whether replacement file ${prepared.path} is ignored by Git. ${ignored.stderr.trim()}`,
+        );
+      }
+    }
     return {
       alreadyApplied: false,
       hadConflicts: false,
@@ -339,7 +360,6 @@ export async function applyPatch(
   }
 
   // Reject mode can partially remove files before a directory replacement fails.
-  const replacement = preparedPaths.find(({ replacesDirectory }) => replacesDirectory);
   if (replacement) {
     throw new Error(
       `Cannot safely apply the directory-to-file replacement at ${replacement.path}. Resolve the patch conflict before retrying.`,
