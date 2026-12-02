@@ -1,6 +1,6 @@
 {
   "name": "patchworks",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Keep a repository synchronized with its template one commit at a time.",
   "keywords": [
     "git",
