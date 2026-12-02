@@ -1,12 +1,14 @@
-import { chmod, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createGitRunner } from "../../src/core/git.js";
 import { runPatchworksUpdate } from "../../src/update/index.js";
 import {
   commitAll,
   createBasicRepositories,
   git,
   initializeGitRepository,
+  writePatchworksConfig,
   type TestRepository,
 } from "./helpers.js";
 
@@ -26,6 +28,59 @@ afterEach(async () => {
 });
 
 describe("Patchworks update integration", () => {
+  async function directoryReplacement() {
+    const { template, project } = await fixture();
+    for (const repository of [template, project]) {
+      await mkdir(path.join(repository, "item", "nested"), { recursive: true });
+      await writeFile(path.join(repository, "item", "nested", "child"), "original\n");
+      await writeFile(path.join(repository, ".gitignore"), "*.local\n");
+    }
+    const current = await commitAll(template, "template: tracked directory");
+    await writePatchworksConfig(project, template, current);
+    await commitAll(project, "project: tracked directory");
+    await rm(path.join(template, "item"), { recursive: true });
+    await writeFile(path.join(template, "item"), "replacement\n");
+    const next = await commitAll(template, "template: replace directory");
+    return { project, next };
+  }
+
+  it("applies a tracked directory-to-file replacement without staging files", async () => {
+    const { project, next } = await directoryReplacement();
+    const result = await runPatchworksUpdate({ workspace: project });
+    expect(result).toMatchObject({
+      status: "updated",
+      nextCommit: next,
+      changedFiles: [".patchworks.json", "item", "item/nested/child"],
+      stagedFiles: [],
+    });
+    expect(await readFile(path.join(project, "item"), "utf8")).toBe("replacement\n");
+  });
+
+  it("preserves ignored files in a directory a patch would replace", async () => {
+    const { project } = await directoryReplacement();
+    const ignored = path.join(project, "item", "notes.local");
+    await writeFile(ignored, "keep\n");
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(
+      "already exists as an ignored or untracked file",
+    );
+    expect(await readFile(ignored, "utf8")).toBe("keep\n");
+  });
+
+  it("restores a replaced tracked directory after a later error", async () => {
+    const { project } = await directoryReplacement();
+    const realGit = createGitRunner(project);
+    const failure = new Error("injected status collection failure");
+    await expect(runPatchworksUpdate({
+      workspace: project,
+      gitRunner: async (args, options) => {
+        if (args[0] === "diff" && args.includes("HEAD")) throw failure;
+        return realGit(args, options);
+      },
+    })).rejects.toBe(failure);
+    expect(await readFile(path.join(project, "item", "nested", "child"), "utf8")).toBe("original\n");
+    expect(await git(project, "status", "--porcelain")).toBe("");
+  });
+
   it("applies exactly one template commit and leaves no persistent remote", async () => {
     const repositories = await fixture();
     await writeFile(

@@ -3,6 +3,7 @@ import {
   copyFile,
   lstat,
   mkdir,
+  readdir,
   rename,
 } from "node:fs/promises";
 import path from "node:path";
@@ -11,6 +12,7 @@ import type { GitRunner } from "../core/git.js";
 export type PreparedPatchPath = {
   isGitlink: boolean;
   path: string;
+  replacesDirectory?: true;
   wasTracked: boolean;
 };
 
@@ -94,6 +96,27 @@ async function assertConflictDestination(
   }
 }
 
+async function directoryContainsOnlyPatchedFiles(
+  workspace: string,
+  relativePath: string,
+  trackedPaths: ReadonlySet<string>,
+  patchPaths: ReadonlySet<string>,
+): Promise<boolean> {
+  const entries = await readdir(path.join(workspace, relativePath), {
+    withFileTypes: true,
+  });
+  if (!entries.length) return false;
+
+  for (const entry of entries) {
+    const child = `${relativePath}/${entry.name}`;
+    const covered = entry.isDirectory()
+      ? await directoryContainsOnlyPatchedFiles(workspace, child, trackedPaths, patchPaths)
+      : trackedPaths.has(child) && patchPaths.has(child);
+    if (!covered) return false;
+  }
+  return true;
+}
+
 export async function preparePatchPaths(
   workspace: string,
   patchPaths: readonly string[],
@@ -104,7 +127,8 @@ export async function preparePatchPaths(
   await assertConflictDestination(workspace, nextCommit);
   const prepared: PreparedPatchPath[] = [];
 
-  for (const relativePath of [...new Set(patchPaths)]) {
+  const paths = new Set(patchPaths);
+  for (const relativePath of paths) {
     const target = resolveSafePath(workspace, relativePath);
     await assertSafeAncestors(workspace, target);
     const targetState = await pathState(target);
@@ -115,8 +139,13 @@ export async function preparePatchPaths(
       "--",
       relativePath,
     ]);
-    const wasTracked = tracked.stdout.split("\0").includes(relativePath);
-    if (!wasTracked && targetState) {
+    const trackedPaths = new Set(tracked.stdout.split("\0").filter(Boolean));
+    const wasTracked = trackedPaths.has(relativePath);
+    const replacesDirectory =
+      !wasTracked &&
+      targetState?.isDirectory() &&
+      await directoryContainsOnlyPatchedFiles(workspace, relativePath, trackedPaths, paths);
+    if (!wasTracked && targetState && !replacesDirectory) {
       throw new Error(
         `Template path ${relativePath} already exists as an ignored or untracked file. Patchworks will not overwrite it.`,
       );
@@ -131,6 +160,7 @@ export async function preparePatchPaths(
     prepared.push({
       isGitlink: gitlinkPaths.has(relativePath),
       path: relativePath,
+      ...(replacesDirectory ? { replacesDirectory: true as const } : {}),
       wasTracked,
     });
   }
@@ -182,10 +212,11 @@ async function unstageForReview(
       ...ordinaryPaths.slice(index, index + 200).map(({ path }) => path),
     ]);
   }
+  // Adding a replacement with intent-to-add would stage the removed children.
   await markNewFilesForReview(
     workspace,
     ordinaryPaths
-      .filter(({ wasTracked }) => !wasTracked)
+      .filter(({ wasTracked, replacesDirectory }) => !wasTracked && !replacesDirectory)
       .map(({ path }) => path),
     gitRunner,
   );
@@ -218,7 +249,15 @@ async function createConflictArtifacts(
   recovery?.artifactFiles.push(fullPatch);
   const rejectArtifacts: string[] = [];
 
+  const replacedDirectories: string[] = [];
   for (const prepared of preparedPaths) {
+    if (prepared.replacesDirectory &&
+        !(await pathState(resolveSafePath(workspace, prepared.path)))?.isDirectory()) {
+      replacedDirectories.push(`${prepared.path}/`);
+    }
+  }
+  for (const prepared of preparedPaths) {
+    if (replacedDirectories.some((prefix) => prepared.path.startsWith(prefix))) continue;
     const source = `${resolveSafePath(workspace, prepared.path)}.rej`;
     await assertSafeAncestors(workspace, source);
     const sourceState = await pathState(source);
@@ -311,7 +350,7 @@ export async function applyPatch(
   if (result.code === 0 && !hasGitlink) {
     await markNewFilesForReview(
       workspace,
-      preparedPaths.filter(({ wasTracked }) => !wasTracked).map(({ path }) => path),
+      preparedPaths.filter(({ wasTracked, replacesDirectory }) => !wasTracked && !replacesDirectory).map(({ path }) => path),
       gitRunner,
     );
     return {
@@ -333,7 +372,7 @@ export async function applyPatch(
     workspace,
     [
       ...preparedPaths
-        .filter(({ wasTracked }) => !wasTracked)
+        .filter(({ wasTracked, replacesDirectory }) => !wasTracked && !replacesDirectory)
         .map(({ path }) => path),
       artifacts.fullPatch,
       ...artifacts.rejectArtifacts,

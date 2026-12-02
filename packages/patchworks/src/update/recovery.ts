@@ -56,8 +56,25 @@ export async function rollbackPatch(
     return;
   }
 
-  const trackedPaths: string[] = [];
   const addedPaths = [...recovery.artifactFiles];
+  // Remove added files first so restored descendants can reclaim their directories.
+  for (const prepared of preparedPaths) {
+    if (prepared.wasTracked) continue;
+    const relativePath = prepared.path;
+    addedPaths.push(relativePath);
+    await attemptCleanup(failures, `Remove ${relativePath}`, () =>
+      removeGeneratedPath(workspace, relativePath, prepared.isGitlink ? "either" : "file"),
+    );
+  }
+  if (addedPaths.length) {
+    await attemptCleanup(failures, "Remove generated index entries", () =>
+      gitRunner(["update-index", "--force-remove", "-z", "--stdin"], {
+        input: `${addedPaths.join("\0")}\0`,
+      }),
+    );
+  }
+
+  const trackedPaths: string[] = [];
   for (const prepared of preparedPaths) {
     const relativePath = prepared.path;
     if (prepared.wasTracked) {
@@ -69,11 +86,6 @@ export async function rollbackPatch(
         }
         trackedPaths.push(relativePath);
       });
-    } else {
-      addedPaths.push(relativePath);
-      await attemptCleanup(failures, `Remove ${relativePath}`, () =>
-        removeGeneratedPath(workspace, relativePath, prepared.isGitlink ? "either" : "file"),
-      );
     }
     if (recovery.mode === "reject") {
       const reject = `${relativePath}.rej`;
@@ -95,13 +107,6 @@ export async function rollbackPatch(
         "--",
         ...trackedPaths.slice(index, index + 200),
       ]),
-    );
-  }
-  if (addedPaths.length) {
-    await attemptCleanup(failures, "Remove generated index entries", () =>
-      gitRunner(["update-index", "--force-remove", "-z", "--stdin"], {
-        input: `${addedPaths.join("\0")}\0`,
-      }),
     );
   }
   for (const file of recovery.artifactFiles) {
