@@ -6,5 +6,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["entrypoint.mjs", "runtime.mjs"]
+  "include": ["entrypoint.mjs", "runtime.mjs", "runtime.test.ts"]
 }

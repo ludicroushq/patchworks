@@ -418,7 +418,7 @@ async function ensureRealDirectory(directory: string): Promise<void> {
     }
     const racedState = await pathState(directory);
     if (!racedState || racedState.isSymbolicLink() || !racedState.isDirectory()) {
-      throw new Error(`Refusing to write through '${directory}'.`);
+      throw new Error(`Refusing to write through '${directory}'.`, { cause: error });
     }
   }
 }
@@ -741,7 +741,7 @@ export async function createRepository(
         cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
       throw new Error(
         `${original}\n\nPatchworks also failed to remove the temporary repository:\n${cleanup}`,
-        { cause: error },
+        { cause: cleanupError },
       );
     }
     throw error;

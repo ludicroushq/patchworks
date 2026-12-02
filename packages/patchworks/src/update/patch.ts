@@ -169,14 +169,14 @@ async function unstageForReview(
       "--quiet",
       "HEAD",
       "--",
-      ...ordinaryPaths.slice(index, index + 200).map(({ path }) => path),
+      ...ordinaryPaths.slice(index, index + 200).map(({ path: relativePath }) => relativePath),
     ]);
   }
   await markNewFilesForReview(
     workspace,
     ordinaryPaths
       .filter(({ wasTracked }) => !wasTracked)
-      .map(({ path }) => path),
+      .map(({ path: relativePath }) => relativePath),
     gitRunner,
   );
 }
@@ -275,7 +275,7 @@ export async function applyPatch(
       rejectArtifacts: [],
       stagedPaths: preparedPaths
         .filter(({ isGitlink }) => isGitlink)
-        .map(({ path }) => path),
+        .map(({ path: relativePath }) => relativePath),
     };
   }
 
@@ -301,7 +301,7 @@ export async function applyPatch(
   if (result.code === 0 && !hasGitlink) {
     await markNewFilesForReview(
       workspace,
-      preparedPaths.filter(({ wasTracked }) => !wasTracked).map(({ path }) => path),
+      preparedPaths.filter(({ wasTracked }) => !wasTracked).map(({ path: relativePath }) => relativePath),
       gitRunner,
     );
     return {
@@ -324,7 +324,7 @@ export async function applyPatch(
     [
       ...preparedPaths
         .filter(({ wasTracked }) => !wasTracked)
-        .map(({ path }) => path),
+        .map(({ path: relativePath }) => relativePath),
       artifacts.fullPatch,
       ...artifacts.rejectArtifacts,
     ],

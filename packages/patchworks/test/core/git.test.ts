@@ -65,7 +65,7 @@ describe("Git process runner", () => {
     const runner = createGitRunner(repository);
     await expect(
       runner(["not-a-patchworks-git-command"], { input: "x".repeat(1024 * 1024) }),
-    ).rejects.toThrow("not-a-patchworks-git-command");
+    ).rejects.toThrow("'not-a-patchworks-git-command' is not a git command");
   });
 
   it("quotes display-only command arguments", () => {

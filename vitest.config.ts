@@ -10,7 +10,7 @@ export default defineConfig({
     clearMocks: true,
     environment: "node",
     include: [
-      "action/**/*.{test,spec}.mjs",
+      "action/**/*.{test,spec}.{mjs,ts}",
       "packages/*/test/**/*.{test,spec}.ts",
     ],
     mockReset: true,

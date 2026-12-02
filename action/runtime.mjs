@@ -60,7 +60,7 @@ function escapeAnnotation(value) {
 
 /** @param {string} file */
 function displayPath(file) {
-  return JSON.stringify(String(file)).slice(1, -1).replaceAll("`", "\\`");
+  return JSON.stringify(file).slice(1, -1).replaceAll("`", "\\`");
 }
 
 /** @param {string} repository */
@@ -744,6 +744,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   } catch (error) {
     throw new Error(
       `Patchworks did not produce a valid report at ${reportPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
     );
   }
 

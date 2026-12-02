@@ -21,5 +21,10 @@
     "denyWarnings": true,
     "reportUnusedDisableDirectives": "error",
     "typeAware": true
+  },
+  "rules": {
+    "eslint/preserve-caught-error": "error",
+    "eslint/no-shadow": "error",
+    "typescript/no-unnecessary-type-conversion": "error"
   }
 }
