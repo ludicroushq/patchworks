@@ -1,0 +1,26 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignoreBinaries": ["jactionlint"],
+  "ignoreDependencies": ["@arethetypeswrong/cli"],
+  "workspaces": {
+    ".": {
+      "entry": [
+        "action/entrypoint.mjs",
+        "action/**/*.test.{mjs,ts}",
+        "tooling/composite/git-transport.cjs"
+      ],
+      "project": ["action/**/*.{mjs,ts}", "tooling/**/*.{cjs,ts}"]
+    },
+    "packages/patchworks": {
+      "entry": ["test/**/*.test.ts"]
+    },
+    "docs": {
+      "next": false,
+      "entry": [
+        "next.config.mjs",
+        "src/app/**/{layout,page,route}.{ts,tsx}",
+        "src/mdx-components.tsx"
+      ]
+    }
+  }
+}

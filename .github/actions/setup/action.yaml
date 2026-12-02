@@ -8,5 +8,5 @@ runs:
       with:
         version: 2026.11.1
         env: false
-    - run: bun install --frozen-lockfile
+    - run: mise exec -- bun install --frozen-lockfile
       shell: bash

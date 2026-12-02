@@ -13,12 +13,7 @@ export default defineConfig({
   dts: {
     sourcemap: true,
   },
-  entry: [
-    "src/index.ts",
-    "src/commands/create.ts",
-    "src/commands/update.ts",
-    "src/update/index.ts",
-  ],
+  entry: ["src/index.ts"],
   failOnWarn: true,
   format: ["esm", "cjs"],
   platform: "node",

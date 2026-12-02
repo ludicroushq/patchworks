@@ -14,14 +14,16 @@ export const updateCommand = command({
   },
   handler: async (opts) => {
     try {
-      const result = await runPatchworksUpdate({ rebase: opts.rebase ?? false });
+      const result = await runPatchworksUpdate({
+        rebase: opts.rebase ?? false,
+        onProgress: (message) => {
+          console.log(message);
+        },
+        workspace: process.env["GITHUB_WORKSPACE"] ?? process.cwd(),
+      });
 
       if (opts.report) {
-        await fs.writeFile(
-          opts.report,
-          JSON.stringify(result, null, 2),
-          "utf8",
-        );
+        await fs.writeFile(opts.report, JSON.stringify(result, null, 2), "utf8");
       }
 
       if (!result.hasChanges) {
@@ -33,9 +35,7 @@ export const updateCommand = command({
       const next = result.nextCommit.slice(0, 7);
       console.log(
         result.hadConflicts
-          ? chalk.yellow(
-              `Prepared Patchworks update ${current} -> ${next} with conflicts`,
-            )
+          ? chalk.yellow(`Prepared Patchworks update ${current} -> ${next} with conflicts`)
           : chalk.green(`Prepared Patchworks update ${current} -> ${next}`),
       );
       if (result.hadConflicts) {
@@ -46,9 +46,7 @@ export const updateCommand = command({
         );
       } else {
         console.log(
-          chalk.blue(
-            "Changes are in your working tree. Validate and commit them when ready.",
-          ),
+          chalk.blue("Changes are in your working tree. Validate and commit them when ready."),
         );
       }
       if (result.stagedFiles.length > 0) {

@@ -71,10 +71,10 @@ With no open pull request, the action:
    filenames, reject artifacts, and changed workflow files.
 5. Checks workflow-file permissions and verifies that the update branch and
    open pull request state still match preflight.
-6. Uses
-   [`peter-evans/create-pull-request`](https://github.com/peter-evans/create-pull-request)
-   to open a pull request containing all prepared changes and a current reject
-   list. A conflicted update still opens a reviewable pull request.
+6. Pushes only if the update branch is still at the ref recorded before
+   checkout. If another run or contributor has changed the ref, the push
+   stops. Patchworks then opens a pull request containing the prepared changes
+   and a current reject list.
 
 Later runs skip checkout while that pull request is open. If the branch push
 succeeds but pull request creation fails, inspect the surviving branch. You
@@ -170,7 +170,7 @@ other hosts use their own ambient Git credentials and never receive the token.
 | `next-commit` | Template commit prepared by the update |
 | `pull-request-url` | Existing or newly created update pull-request URL |
 | `pull-request-number` | Number returned for a newly created pull request |
-| `pull-request-operation` | Operation returned by the pull-request action |
+| `pull-request-operation` | `created` when the publish step confirms the update pull request, or `none` when the prepared tree matches the base |
 | `permission-check` | `custom-token`, `not-verifiable`, `not-needed`, `unknown`, or `missing-token` |
 
 `has-changes`, `has-rejects`, `had-conflicts`, `workflow-changes`, and the

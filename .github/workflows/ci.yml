@@ -26,7 +26,7 @@ jobs:
         uses: ./.github/actions/setup
 
       - name: Check repository
-        run: bun run check
+        run: mise exec -- bun run check
 
   minimum-node-package:
     name: Package artifacts (Node 18)
@@ -41,15 +41,15 @@ jobs:
         uses: ./.github/actions/setup
 
       - name: Build package
-        run: bun run --filter patchworks build
+        run: mise exec -- bun run --filter patchworks build
 
       - name: Set up minimum supported Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 18
+          node-version: 18.20.8
 
       - name: Verify package artifacts
         run: |
           node --version
-          node -e "if (Number(process.versions.node.split('.')[0]) !== 18) throw new Error('Expected Node.js 18')"
-          bun run test:package
+          node -e "if (process.versions.node !== '18.20.8') throw new Error('Expected Node.js 18.20.8')"
+          bun tooling/package-artifacts.ts --cli-only

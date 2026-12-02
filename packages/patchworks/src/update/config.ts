@@ -3,6 +3,7 @@ import { lstat, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import process from "node:process";
+import { isErrnoException } from "../core/filesystem.js";
 
 const MAX_CONFIG_BYTES = 1024 * 1024;
 
@@ -14,6 +15,13 @@ export type PatchworksConfig = {
   };
   version?: string;
   [key: string]: unknown;
+};
+
+export type PatchworksConfigFile = {
+  config: PatchworksConfig;
+  path: string;
+  mode: number;
+  contents: Buffer;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -47,10 +55,37 @@ function validateRepository(repository: string): void {
     }
 
     if (parsed.search || parsed.hash) {
-      throw new Error(
-        "template.repository must not contain a query string or fragment",
-      );
+      throw new Error("template.repository must not contain a query string or fragment");
     }
+  }
+}
+
+function assertPatchworksConfig(value: unknown): asserts value is PatchworksConfig {
+  if (!isRecord(value)) {
+    throw new Error(".patchworks.json must contain a JSON object");
+  }
+
+  const { commit, template, version } = value;
+  if (typeof commit !== "string" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(commit)) {
+    throw new Error("commit must be a full 40- or 64-character Git object ID in .patchworks.json");
+  }
+
+  if (!isRecord(template)) {
+    throw new Error("Missing template in patchworks config");
+  }
+
+  const { repository, branch } = template;
+  if (typeof repository !== "string" || repository.length === 0) {
+    throw new Error("Missing template.repository in patchworks config");
+  }
+  validateRepository(repository);
+
+  if (branch !== undefined && (typeof branch !== "string" || !branch)) {
+    throw new Error("template.branch must be a non-empty string when provided");
+  }
+
+  if (version !== undefined && typeof version !== "string") {
+    throw new Error("version must be a string when provided");
   }
 }
 
@@ -60,60 +95,25 @@ export function parsePatchworksConfig(raw: string): PatchworksConfig {
     value = JSON.parse(raw);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Unable to parse .patchworks.json. Ensure it is valid JSON. ${detail}`,
-    );
+    throw new Error(`Unable to parse .patchworks.json. Ensure it is valid JSON. ${detail}`, {
+      cause: error,
+    });
   }
 
-  if (!isRecord(value)) {
-    throw new Error(".patchworks.json must contain a JSON object");
-  }
-
-  if (
-    typeof value.commit !== "string" ||
-    !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(value.commit)
-  ) {
-    throw new Error(
-      "commit must be a full 40- or 64-character Git object ID in .patchworks.json",
-    );
-  }
-
-  if (!isRecord(value.template)) {
-    throw new Error("Missing template in patchworks config");
-  }
-
-  const repository = value.template.repository;
-  if (typeof repository !== "string" || repository.length === 0) {
-    throw new Error("Missing template.repository in patchworks config");
-  }
-  validateRepository(repository);
-
-  const branch = value.template.branch;
-  if (branch !== undefined && (typeof branch !== "string" || !branch)) {
-    throw new Error("template.branch must be a non-empty string when provided");
-  }
-
-  const version = value.version;
-  if (version !== undefined && typeof version !== "string") {
-    throw new Error("version must be a string when provided");
-  }
-
-  return value as PatchworksConfig;
+  assertPatchworksConfig(value);
+  return value;
 }
 
-export async function readPatchworksConfig(
-  workspace: string,
-): Promise<{ config: PatchworksConfig; path: string; mode: number; contents: Buffer }> {
+export async function readPatchworksConfig(workspace: string): Promise<PatchworksConfigFile> {
   const configPath = path.join(workspace, ".patchworks.json");
   let fileStat;
   try {
     fileStat = await lstat(configPath);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
-      throw new Error(
-        `.patchworks.json not found at ${configPath}. Cannot continue.`,
-      );
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      throw new Error(`.patchworks.json not found at ${configPath}. Cannot continue.`, {
+        cause: error,
+      });
     }
     throw error;
   }
@@ -124,15 +124,10 @@ export async function readPatchworksConfig(
     );
   }
   if (fileStat.size > MAX_CONFIG_BYTES) {
-    throw new Error(
-      `.patchworks.json exceeds the ${MAX_CONFIG_BYTES}-byte safety limit`,
-    );
+    throw new Error(`.patchworks.json exceeds the ${MAX_CONFIG_BYTES}-byte safety limit`);
   }
 
-  const handle = await open(
-    configPath,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-  );
+  const handle = await open(configPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const contents = await handle.readFile();
     return {
@@ -160,10 +155,7 @@ export async function replacePatchworksConfig(
   mode: number,
 ): Promise<void> {
   const directory = path.dirname(configPath);
-  const temporaryPath = path.join(
-    directory,
-    `.patchworks.json.tmp-${process.pid}-${randomUUID()}`,
-  );
+  const temporaryPath = path.join(directory, `.patchworks.json.tmp-${process.pid}-${randomUUID()}`);
   const handle = await open(temporaryPath, "wx", mode);
 
   try {

@@ -1,12 +1,15 @@
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import assert from "node:assert/strict";
+import type {
+  SpawnSyncOptions,
+  SpawnSyncOptionsWithBufferEncoding,
+  SpawnSyncOptionsWithStringEncoding,
+  SpawnSyncReturns,
+} from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { Mock } from "vitest";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -25,8 +28,80 @@ import {
   writeWarning,
 } from "./runtime.mjs";
 
-function response(status, body, headers) {
+function response(status: number, body: unknown, headers: ResponseInit["headers"] = {}) {
   return new Response(JSON.stringify(body), { status, headers });
+}
+
+function fetchCall(fetchImpl: Mock<typeof fetch>, index: number) {
+  const call = fetchImpl.mock.calls[index];
+  assert.ok(call, `Expected fetch call ${index + 1}`);
+  const [url, request] = call;
+  assert.ok(url instanceof URL);
+  assert.ok(request);
+  return { url, request };
+}
+
+type SpawnFixture = {
+  status?: number | null;
+  stdout?: string | null;
+  error?: Error;
+};
+
+function mockSpawn({ status = 0, stdout = "", error }: SpawnFixture = {}) {
+  type Call = [
+    command: string,
+    argsOrOptions?: readonly string[] | SpawnSyncOptions,
+    options?: SpawnSyncOptions,
+  ];
+  const calls = vi.fn<(...call: Call) => void>();
+
+  // Match spawnSync's string and Buffer results so the same fixture can serve git and npm.
+  function spawn(
+    command: string,
+    options: SpawnSyncOptionsWithStringEncoding,
+  ): SpawnSyncReturns<string>;
+  function spawn(
+    command: string,
+    args: readonly string[],
+    options: SpawnSyncOptionsWithStringEncoding,
+  ): SpawnSyncReturns<string>;
+  function spawn(
+    command: string,
+    argsOrOptions?: readonly string[] | SpawnSyncOptionsWithBufferEncoding,
+    options?: SpawnSyncOptionsWithBufferEncoding,
+  ): SpawnSyncReturns<Buffer<ArrayBuffer>>;
+  function spawn(...call: Call): SpawnSyncReturns<string | Buffer<ArrayBuffer>>;
+  function spawn(...call: Call): SpawnSyncReturns<string | Buffer<ArrayBuffer>> {
+    calls(...call);
+    const [, argsOrOptions, options] = call;
+    const encoding =
+      argsOrOptions && !("length" in argsOrOptions) ? argsOrOptions.encoding : options?.encoding;
+    const output = encoding && encoding !== "buffer" ? (stdout ?? "") : Buffer.from(stdout ?? "");
+    const stderr = typeof output === "string" ? "" : Buffer.alloc(0);
+    const result = {
+      pid: 1,
+      output: [null, output, stderr],
+      stdout: output,
+      stderr,
+      status,
+      signal: null,
+      ...(error && { error }),
+    };
+    // Node's type declares stdout as present, but git status also handles its absence.
+    if (stdout === null) Reflect.deleteProperty(result, "stdout");
+    return result;
+  }
+
+  function updateCall() {
+    const call = calls.mock.calls[0];
+    assert.ok(call, "Expected the CLI to spawn");
+    const [command, args, options] = call;
+    assert.ok(args && "length" in args, "Expected the CLI arguments");
+    assert.ok(options?.env, "Expected the CLI environment");
+    return { command, args, cwd: options.cwd, env: options.env };
+  }
+
+  return { spawn, calls, updateCall };
 }
 
 function outputFile() {
@@ -34,7 +109,7 @@ function outputFile() {
   return join(directory, "output.txt");
 }
 
-function writeConfig(directory, repository) {
+function writeConfig(directory: string, repository: string) {
   writeFileSync(
     join(directory, ".patchworks.json"),
     JSON.stringify({
@@ -49,7 +124,13 @@ describe("GitHub command files", () => {
   it("chooses a delimiter that cannot be injected by multiline report data", () => {
     const ids = ["collision", "safe"];
     const value = "body\npatchworks_collision\nnext";
-    expect(createDelimiter(value, () => ids.shift())).toBe("patchworks_safe");
+    expect(
+      createDelimiter(value, () => {
+        const id = ids.shift();
+        assert.ok(id, "Expected another delimiter candidate");
+        return id;
+      }),
+    ).toBe("patchworks_safe");
 
     const file = outputFile();
     writeCommandFile(file, { pr_body: value }, () => "safe");
@@ -59,21 +140,19 @@ describe("GitHub command files", () => {
   });
 
   it("rejects output names that could inject commands", () => {
-    expect(() =>
-      writeCommandFile(outputFile(), { "safe\nINJECTED": "value" }),
-    ).toThrow("Invalid GitHub output name");
+    expect(() => {
+      writeCommandFile(outputFile(), { "safe\nINJECTED": "value" });
+    }).toThrow("Invalid GitHub output name");
   });
 
   it("requires a command file and serializes nullish values as empty strings", () => {
-    expect(() => writeCommandFile("", { safe: "value" })).toThrow(
-      "GitHub command file path is not available",
-    );
+    expect(() => {
+      writeCommandFile("", { safe: "value" });
+    }).toThrow("GitHub command file path is not available");
 
     const file = outputFile();
     writeCommandFile(file, { empty: null }, () => "fixed");
-    expect(readFileSync(file, "utf8")).toBe(
-      "empty<<patchworks_fixed\n\npatchworks_fixed\n",
-    );
+    expect(readFileSync(file, "utf8")).toBe("empty<<patchworks_fixed\n\npatchworks_fixed\n");
   });
 
   it("escapes annotations and appends trimmed job summaries", () => {
@@ -83,9 +162,7 @@ describe("GitHub command files", () => {
     writeError("50%:\r\n,failed");
     writeWarning(42);
 
-    expect(error).toHaveBeenCalledWith(
-      "::error title=Patchworks::50%25%3A%0D%0A%2Cfailed",
-    );
+    expect(error).toHaveBeenCalledWith("::error title=Patchworks::50%25%3A%0D%0A%2Cfailed");
     expect(warning).toHaveBeenCalledWith("::warning title=Patchworks::42");
 
     const file = outputFile();
@@ -104,7 +181,7 @@ describe("preflight", () => {
   };
 
   it("blocks immediately when no token is available", async () => {
-    const fetchImpl = vi.fn();
+    const fetchImpl = vi.fn<typeof fetch>();
     const result = await preflight({
       ...base,
       customToken: false,
@@ -127,14 +204,14 @@ describe("preflight", () => {
       preflight({
         ...base,
         customToken: false,
-        fetchImpl: vi.fn(),
+        fetchImpl: vi.fn<typeof fetch>(),
         repository: "owner/repo/extra",
       }),
     ).rejects.toThrow("Invalid GitHub repository identifier");
   });
 
   it("stops before checkout when an update pull request is already open", async () => {
-    const fetchImpl = vi.fn(async () =>
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
       response(200, [{ html_url: "https://github.test/owner/repo/pull/7" }]),
     );
     const result = await preflight({
@@ -148,11 +225,11 @@ describe("preflight", () => {
       skip: "true",
       status: "pull-request-open",
     });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
   it("handles an open pull request without a usable URL", async () => {
-    const fetchImpl = vi.fn(async () => response(200, [{}]));
+    const fetchImpl = vi.fn<typeof fetch>(async () => response(200, [{}]));
     const result = await preflight({
       ...base,
       customToken: true,
@@ -172,14 +249,14 @@ describe("preflight", () => {
       preflight({
         ...base,
         customToken: false,
-        fetchImpl: vi.fn(async () => response(200, { items: [] })),
+        fetchImpl: vi.fn<typeof fetch>(async () => response(200, { items: [] })),
       }),
     ).rejects.toThrow("invalid pull request response");
   });
 
   it("uses a custom token without attempting the unavailable settings API", async () => {
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
       .mockResolvedValueOnce(response(404, { message: "Not Found" }));
     const result = await preflight({
@@ -196,7 +273,7 @@ describe("preflight", () => {
 
   it("warns honestly when GITHUB_TOKEN settings and unattended CI cannot be verified", async () => {
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
       .mockResolvedValueOnce(response(404, { message: "Not Found" }));
     const result = await preflight({
@@ -208,16 +285,14 @@ describe("preflight", () => {
     expect(result.blocked).toBe(false);
     expect(result.outputs.permission_check).toBe("not-verifiable");
     expect(result.message).toContain("does not grant this token the Administration permission");
-    expect(result.message).toContain(
-      "Settings > Actions > General > Workflow permissions",
-    );
+    expect(result.message).toContain("Settings > Actions > General > Workflow permissions");
     expect(result.message).toContain("do not trigger normal unattended CI");
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it("preserves a GitHub Enterprise API path and sends authenticated requests", async () => {
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
       .mockResolvedValueOnce(response(404, { message: "Not Found" }));
     const result = await preflight({
@@ -232,7 +307,7 @@ describe("preflight", () => {
       blocked: false,
       outputs: { permission_check: "custom-token", status: "ready" },
     });
-    const [pullsUrl, request] = fetchImpl.mock.calls[0];
+    const { url: pullsUrl, request } = fetchCall(fetchImpl, 0);
     expect(String(pullsUrl)).toBe(
       "https://github.enterprise.test/api/v3/repos/owner/repo/pulls?state=open&head=owner%3Apatchworks%2Fupdate&per_page=1",
     );
@@ -240,7 +315,7 @@ describe("preflight", () => {
       Authorization: "Bearer secret",
       "X-GitHub-Api-Version": "2022-11-28",
     });
-    expect(String(fetchImpl.mock.calls[1][0])).toBe(
+    expect(String(fetchCall(fetchImpl, 1).url)).toBe(
       "https://github.enterprise.test/api/v3/repos/owner/repo/git/ref/heads/patchworks/update",
     );
   });
@@ -248,11 +323,9 @@ describe("preflight", () => {
   it("reuses only an update branch matching the newest merged pull request head", async () => {
     const currentSha = "c".repeat(40);
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
-      .mockResolvedValueOnce(
-        response(200, { object: { sha: currentSha } }),
-      )
+      .mockResolvedValueOnce(response(200, { object: { sha: currentSha } }))
       .mockResolvedValueOnce(
         response(200, [
           {
@@ -283,50 +356,67 @@ describe("preflight", () => {
         status: "ready",
       },
     });
-    const closedPullsUrl = fetchImpl.mock.calls[2][0];
+    const closedPullsUrl = fetchCall(fetchImpl, 2).url;
     expect(closedPullsUrl.searchParams.get("state")).toBe("closed");
-    expect(closedPullsUrl.searchParams.get("head")).toBe(
-      "owner:patchworks/update",
-    );
+    expect(closedPullsUrl.searchParams.get("head")).toBe("owner:patchworks/update");
     expect(closedPullsUrl.searchParams.get("per_page")).toBe("100");
   });
 
   it.each([
     ["full page", 100, undefined],
-    ["next link", 1, { Link: '<https://api.github.test/repos/owner/repo/pulls?page=2>; rel="next"' }],
-  ])("checks later pages after a %s before certifying a stale branch", async (_label, size, headers) => {
-    const branchHead = "a".repeat(40);
-    const newerHead = "b".repeat(40);
-    const fetchImpl = vi
-      .fn()
-      .mockResolvedValueOnce(response(200, []))
-      .mockResolvedValueOnce(response(200, { object: { sha: branchHead } }))
-      .mockResolvedValueOnce(response(200, [
-        { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
-        ...Array.from({ length: size - 1 }, () => ({ merged_at: null })),
-      ], headers))
-      .mockResolvedValueOnce(response(200, [
-        { head: { sha: newerHead }, merged_at: "2026-01-01T00:00:00Z" },
-      ]));
+    [
+      "next link",
+      1,
+      { Link: '<https://api.github.test/repos/owner/repo/pulls?page=2>; rel="next"' },
+    ],
+  ])(
+    "checks later pages after a %s before certifying a stale branch",
+    async (_label, size, headers) => {
+      const branchHead = "a".repeat(40);
+      const newerHead = "b".repeat(40);
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(response(200, []))
+        .mockResolvedValueOnce(response(200, { object: { sha: branchHead } }))
+        .mockResolvedValueOnce(
+          response(
+            200,
+            [
+              { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
+              ...Array.from({ length: size - 1 }, () => ({ merged_at: null })),
+            ],
+            headers,
+          ),
+        )
+        .mockResolvedValueOnce(
+          response(200, [{ head: { sha: newerHead }, merged_at: "2026-01-01T00:00:00Z" }]),
+        );
 
-    const result = await preflight({ ...base, customToken: true, fetchImpl });
+      const result = await preflight({ ...base, customToken: true, fetchImpl });
 
-    expect(result.blocked).toBe(true);
-    expect(result.message).toContain(newerHead);
-    expect(fetchImpl.mock.calls.slice(2).map(([url]) => url.searchParams.get("page")))
-      .toEqual(["1", "2"]);
-  });
+      expect(result.blocked).toBe(true);
+      expect(result.message).toContain(newerHead);
+      expect(
+        fetchImpl.mock.calls.slice(2).map(([url]) => {
+          assert.ok(url instanceof URL);
+          return url.searchParams.get("page");
+        }),
+      ).toEqual(["1", "2"]);
+    },
+  );
 
   it("fails closed at the history limit even if the branch matches a merge found so far", async () => {
     const branchHead = "a".repeat(40);
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
       .mockResolvedValueOnce(response(200, { object: { sha: branchHead } }))
-      .mockImplementation(async () => response(200, [
-        { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
-        ...Array.from({ length: 99 }, () => ({ merged_at: null })),
-      ]));
+      .mockImplementation(async () =>
+        response(200, [
+          { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
+          ...Array.from({ length: 99 }, () => ({ merged_at: null })),
+        ]),
+      );
 
     const result = await preflight({ ...base, customToken: true, fetchImpl });
 
@@ -348,13 +438,16 @@ describe("preflight", () => {
     ],
   ])("fails closed when history contains %s", async (_label, extraPull, message) => {
     const branchHead = "a".repeat(40);
-    const fetchImpl = vi.fn()
+    const fetchImpl = vi
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
       .mockResolvedValueOnce(response(200, { object: { sha: branchHead } }))
-      .mockResolvedValueOnce(response(200, [
-        { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
-        extraPull,
-      ]));
+      .mockResolvedValueOnce(
+        response(200, [
+          { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
+          extraPull,
+        ]),
+      );
 
     const result = await preflight({ ...base, customToken: true, fetchImpl });
 
@@ -366,15 +459,11 @@ describe("preflight", () => {
     const branchHead = "b".repeat(40);
     const mergedHead = "a".repeat(40);
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(200, { object: { sha: branchHead } }))
       .mockResolvedValueOnce(
-        response(200, { object: { sha: branchHead } }),
-      )
-      .mockResolvedValueOnce(
-        response(200, [
-          { head: { sha: mergedHead }, merged_at: "2026-01-01T00:00:00Z" },
-        ]),
+        response(200, [{ head: { sha: mergedHead }, merged_at: "2026-01-01T00:00:00Z" }]),
       );
     const result = await preflight({
       ...base,
@@ -391,16 +480,10 @@ describe("preflight", () => {
 
   it("blocks an existing branch with no merged pull request history", async () => {
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
-      .mockResolvedValueOnce(
-        response(200, { object: { sha: "b".repeat(40) } }),
-      )
-      .mockResolvedValueOnce(
-        response(200, [
-          { head: { sha: "b".repeat(40) }, merged_at: null },
-        ]),
-      );
+      .mockResolvedValueOnce(response(200, { object: { sha: "b".repeat(40) } }))
+      .mockResolvedValueOnce(response(200, [{ head: { sha: "b".repeat(40) }, merged_at: null }]));
     const result = await preflight({
       ...base,
       customToken: false,
@@ -415,7 +498,7 @@ describe("preflight", () => {
 
   it("fails closed on invalid existing-branch metadata", async () => {
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
       .mockResolvedValueOnce(response(200, { object: {} }));
     const result = await preflight({
@@ -430,11 +513,9 @@ describe("preflight", () => {
 
   it("fails closed when merged pull request history is invalid", async () => {
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
-      .mockResolvedValueOnce(
-        response(200, { object: { sha: "b".repeat(40) } }),
-      )
+      .mockResolvedValueOnce(response(200, { object: { sha: "b".repeat(40) } }))
       .mockResolvedValueOnce(response(200, { items: [] }));
     const result = await preflight({
       ...base,
@@ -447,7 +528,7 @@ describe("preflight", () => {
   });
 
   it("fails closed when it cannot determine whether an update PR exists", async () => {
-    const fetchImpl = vi.fn(async () => response(403, { message: "Forbidden" }));
+    const fetchImpl = vi.fn<typeof fetch>(async () => response(403, { message: "Forbidden" }));
     const result = await preflight({
       ...base,
       customToken: false,
@@ -459,7 +540,7 @@ describe("preflight", () => {
   });
 
   it("includes non-Error lookup failures without exposing a stack", async () => {
-    const fetchImpl = vi.fn(async () => Promise.reject("offline"));
+    const fetchImpl = vi.fn<typeof fetch>(async () => Promise.reject("offline"));
     const result = await preflight({
       ...base,
       customToken: false,
@@ -472,7 +553,7 @@ describe("preflight", () => {
 
   it("fails closed when it cannot inspect an existing update branch", async () => {
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
       .mockResolvedValueOnce(response(500, { message: "Unavailable" }));
     const result = await preflight({
@@ -488,11 +569,9 @@ describe("preflight", () => {
 
   it("fails closed when it cannot inspect merged pull request history", async () => {
     const fetchImpl = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
-      .mockResolvedValueOnce(
-        response(200, { object: { sha: "b".repeat(40) } }),
-      )
+      .mockResolvedValueOnce(response(200, { object: { sha: "b".repeat(40) } }))
       .mockResolvedValueOnce(response(403, { message: "Forbidden" }));
     const result = await preflight({
       ...base,
@@ -505,11 +584,7 @@ describe("preflight", () => {
   });
 
   it("rejects malformed successful API JSON", async () => {
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      text: async () => "not json",
-    }));
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response("not json"));
 
     const result = await preflight({
       ...base,
@@ -527,12 +602,18 @@ describe("mocked update lifecycle", () => {
   const pullUrl = "https://github.test/owner/repo/pull/7";
 
   function scenario() {
-    const remote = { branch: null, openPulls: [], closedPulls: [] };
-    const fetchImpl = vi.fn(async (url) => {
+    const remote: {
+      branch: string | null;
+      openPulls: { html_url: string }[];
+      closedPulls: { head: { sha: string }; merged_at: string }[];
+    } = { branch: null, openPulls: [], closedPulls: [] };
+    const fetchImpl = vi.fn<typeof fetch>(async (url) => {
+      assert.ok(url instanceof URL);
       if (url.pathname.endsWith("/pulls")) {
-        return response(200, url.searchParams.get("state") === "open"
-          ? remote.openPulls
-          : remote.closedPulls);
+        return response(
+          200,
+          url.searchParams.get("state") === "open" ? remote.openPulls : remote.closedPulls,
+        );
       }
       if (url.pathname.endsWith("/git/ref/heads/patchworks/update")) {
         return remote.branch
@@ -541,8 +622,8 @@ describe("mocked update lifecycle", () => {
       }
       throw new Error(`Unexpected API path: ${url.pathname}`);
     });
-    const checkout = vi.fn();
-    const publish = vi.fn((interrupt) => {
+    const checkout = vi.fn<() => void>();
+    const publish = vi.fn<(interrupt: boolean) => void>((interrupt) => {
       remote.branch = updateSha;
       if (interrupt) throw new Error("Interrupted after push");
       remote.openPulls.push({ html_url: pullUrl });
@@ -553,6 +634,11 @@ describe("mocked update lifecycle", () => {
       workflowFiles = [],
       afterCheckout = () => {},
       interrupt = false,
+    }: {
+      customToken?: boolean;
+      workflowFiles?: string[];
+      afterCheckout?: () => void;
+      interrupt?: boolean;
     } = {}) {
       const context = {
         apiUrl: "https://api.github.test",
@@ -564,6 +650,7 @@ describe("mocked update lifecycle", () => {
       };
       const first = await preflight(context);
       if (first.blocked || first.outputs.skip === "true") return first;
+      assert.ok("branch_snapshot" in first.outputs);
       checkout();
       afterCheckout();
       const permissions = guardWorkflowChanges({ customToken, workflowFiles });
@@ -584,8 +671,8 @@ describe("mocked update lifecycle", () => {
 
     expect(rerun.blocked).toBe(true);
     expect(rerun.message).toContain("No merged pull request");
-    expect(checkout).toHaveBeenCalledTimes(1);
-    expect(publish).toHaveBeenCalledTimes(1);
+    expect(checkout).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
     expect(remote.branch).toBe(updateSha);
     expect(remote.openPulls).toEqual([]);
   });
@@ -598,9 +685,9 @@ describe("mocked update lifecycle", () => {
     const rerun = await run();
 
     expect(rerun.outputs).toMatchObject({ skip: "true", pull_request_url: pullUrl });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(checkout).toHaveBeenCalledTimes(1);
-    expect(publish).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(checkout).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -612,8 +699,13 @@ describe("mocked update lifecycle", () => {
     remote.branch = initial;
     remote.closedPulls = [{ head: { sha: updateSha }, merged_at: "2026-01-01T00:00:00Z" }];
 
-    await expect(run({ afterCheckout: () => { remote.branch = current; } }))
-      .rejects.toThrow("changed after preflight");
+    await expect(
+      run({
+        afterCheckout: () => {
+          remote.branch = current;
+        },
+      }),
+    ).rejects.toThrow("changed after preflight");
     expect(publish).not.toHaveBeenCalled();
     expect(remote.branch).toBe(current);
   });
@@ -623,21 +715,27 @@ describe("mocked update lifecycle", () => {
     remote.branch = updateSha;
     remote.closedPulls = [{ head: { sha: updateSha }, merged_at: "2026-01-01T00:00:00Z" }];
 
-    await expect(run({ afterCheckout: () => { remote.openPulls.push({ html_url: pullUrl }); } }))
-      .rejects.toThrow("open Patchworks pull request appeared after preflight");
+    await expect(
+      run({
+        afterCheckout: () => {
+          remote.openPulls.push({ html_url: pullUrl });
+        },
+      }),
+    ).rejects.toThrow("open Patchworks pull request appeared after preflight");
     expect(publish).not.toHaveBeenCalled();
   });
 
   it("blocks workflow changes with the default token before reaching the publish guard", async () => {
     const { fetchImpl, publish, run } = scenario();
     const workflowFiles = [".github/workflows/ci.yml"];
-    await expect(run({ customToken: false, workflowFiles }))
-      .rejects.toThrow("which GITHUB_TOKEN cannot push");
+    await expect(run({ customToken: false, workflowFiles })).rejects.toThrow(
+      "which GITHUB_TOKEN cannot push",
+    );
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(publish).not.toHaveBeenCalled();
 
     await run({ customToken: true, workflowFiles });
-    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledOnce();
   });
 });
 
@@ -651,18 +749,21 @@ describe("publish guard", () => {
   };
 
   it("requires an explicit preflight branch snapshot before looking up remote state", async () => {
-    const fetchImpl = vi.fn();
-    await expect(guardPublish({ ...options, expectedBranch: "", fetchImpl }))
-      .rejects.toThrow("valid preflight branch snapshot");
+    const fetchImpl = vi.fn<typeof fetch>();
+    await expect(guardPublish({ ...options, expectedBranch: "", fetchImpl })).rejects.toThrow(
+      "valid preflight branch snapshot",
+    );
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("fails closed when the fresh branch lookup fails", async () => {
-    const fetchImpl = vi.fn()
+    const fetchImpl = vi
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
       .mockResolvedValueOnce(response(503, { message: "Unavailable" }));
-    await expect(guardPublish({ ...options, fetchImpl }))
-      .rejects.toThrow("GitHub API request failed (503)");
+    await expect(guardPublish({ ...options, fetchImpl })).rejects.toThrow(
+      "GitHub API request failed (503)",
+    );
   });
 });
 
@@ -687,17 +788,15 @@ describe("workflow permission guard", () => {
   });
 
   it("allows an empty workflow list and safely displays unusual paths", () => {
-    expect(
-      guardWorkflowChanges({ customToken: false, workflowFiles: [] }),
-    ).toEqual({ blocked: false });
+    expect(guardWorkflowChanges({ customToken: false, workflowFiles: [] })).toEqual({
+      blocked: false,
+    });
 
     const result = guardWorkflowChanges({
       customToken: false,
       workflowFiles: [".github/workflows/`release`.yml"],
     });
-    expect(result.message).toContain(
-      ".github/workflows/\\`release\\`.yml",
-    );
+    expect(result.message).toContain(".github/workflows/\\`release\\`.yml");
   });
 });
 
@@ -726,9 +825,9 @@ describe("CLI package resolution and execution", () => {
     expect(() => resolvePackageSpec("/unused", "patchworks@1\n--evil")).toThrow(
       "single safe npm package spec",
     );
-    expect(() =>
-      resolvePackageSpec("/unused", `patchworks@1${String.fromCodePoint(127)}`),
-    ).toThrow("single safe npm package spec");
+    expect(() => resolvePackageSpec("/unused", `patchworks@1${String.fromCodePoint(127)}`)).toThrow(
+      "single safe npm package spec",
+    );
     expect(() => resolvePackageSpec("/unused", "a".repeat(2_049))).toThrow(
       "single safe npm package spec",
     );
@@ -753,16 +852,14 @@ describe("CLI package resolution and execution", () => {
     mkdirSync(manifestDirectory, { recursive: true });
     writeFileSync(join(manifestDirectory, "package.json"), "not json");
 
-    expect(() => resolvePackageSpec(directory, "")).toThrow(
-      /JSON|Unexpected token/,
-    );
+    expect(() => resolvePackageSpec(directory, "")).toThrow(/JSON|Unexpected token/);
   });
 
   it("passes package specs and tokens as process arguments and environment only", () => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
     writeConfig(directory, "https://github.com/owner/template.git");
     const githubOutput = join(directory, "output.txt");
-    const spawn = vi.fn(() => ({ status: 0 }));
+    const { spawn, updateCall } = mockSpawn();
     runUpdate({
       actionPath: "/unused",
       githubOutput,
@@ -772,28 +869,24 @@ describe("CLI package resolution and execution", () => {
       workspace: directory,
     });
 
-    const [command, args, options] = spawn.mock.calls[0];
+    const { command, args, cwd, env } = updateCall();
     expect(command).toBe("npm");
-    expect(args).toContain(
-      "--package=https://pkg.pr.new/o/r@abc?token=$NOT_SHELL",
-    );
+    expect(args).toContain("--package=https://pkg.pr.new/o/r@abc?token=$NOT_SHELL");
     expect(args).toContain("--registry=https://registry.npmjs.org/");
-    expect(options.env.GIT_CONFIG_VALUE_0).toContain("basic ");
-    expect(options.env.npm_config_registry).toBe(
-      "https://registry.npmjs.org/",
-    );
-    expect(options.cwd).not.toBe(directory);
-    expect(options.cwd).toMatch(/patchworks-action-/);
-    expect(options.env.GITHUB_WORKSPACE).toBe(directory);
+    expect(env["GIT_CONFIG_VALUE_0"]).toContain("basic ");
+    expect(env["npm_config_registry"]).toBe("https://registry.npmjs.org/");
+    expect(cwd).not.toBe(directory);
+    expect(cwd).toMatch(/patchworks-action-/);
+    expect(env["GITHUB_WORKSPACE"]).toBe(directory);
     expect(JSON.stringify(args)).not.toContain("token-value");
   });
 
   it("preserves existing Git config entries when adding authentication", () => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
     writeConfig(directory, "https://github.com/owner/template.git");
-    const spawn = vi.fn(() => ({ status: 0 }));
-    const previous = process.env.GIT_CONFIG_COUNT;
-    process.env.GIT_CONFIG_COUNT = "2";
+    const { spawn, updateCall } = mockSpawn();
+    const previous = process.env["GIT_CONFIG_COUNT"];
+    process.env["GIT_CONFIG_COUNT"] = "2";
 
     try {
       runUpdate({
@@ -805,23 +898,21 @@ describe("CLI package resolution and execution", () => {
         workspace: directory,
       });
     } finally {
-      if (previous === undefined) delete process.env.GIT_CONFIG_COUNT;
-      else process.env.GIT_CONFIG_COUNT = previous;
+      if (previous === undefined) delete process.env["GIT_CONFIG_COUNT"];
+      else process.env["GIT_CONFIG_COUNT"] = previous;
     }
 
-    const options = spawn.mock.calls[0][2];
-    expect(options.env.GIT_CONFIG_COUNT).toBe("3");
-    expect(options.env.GIT_CONFIG_KEY_2).toBe(
-      "http.https://github.com/.extraheader",
-    );
+    const { env } = updateCall();
+    expect(env["GIT_CONFIG_COUNT"]).toBe("3");
+    expect(env["GIT_CONFIG_KEY_2"]).toBe("http.https://github.com/.extraheader");
   });
 
   it("falls back to the first Git config slot for an invalid inherited count", () => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
     writeConfig(directory, "https://github.com/owner/template.git");
-    const spawn = vi.fn(() => ({ status: 0 }));
-    const previous = process.env.GIT_CONFIG_COUNT;
-    process.env.GIT_CONFIG_COUNT = "invalid";
+    const { spawn, updateCall } = mockSpawn();
+    const previous = process.env["GIT_CONFIG_COUNT"];
+    process.env["GIT_CONFIG_COUNT"] = "invalid";
 
     try {
       runUpdate({
@@ -833,24 +924,19 @@ describe("CLI package resolution and execution", () => {
         workspace: directory,
       });
     } finally {
-      if (previous === undefined) delete process.env.GIT_CONFIG_COUNT;
-      else process.env.GIT_CONFIG_COUNT = previous;
+      if (previous === undefined) delete process.env["GIT_CONFIG_COUNT"];
+      else process.env["GIT_CONFIG_COUNT"] = previous;
     }
 
-    const options = spawn.mock.calls[0][2];
-    expect(options.env.GIT_CONFIG_COUNT).toBe("1");
-    expect(options.env.GIT_CONFIG_KEY_0).toBe(
-      "http.https://github.com/.extraheader",
-    );
+    const { env } = updateCall();
+    expect(env["GIT_CONFIG_COUNT"]).toBe("1");
+    expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.com/.extraheader");
   });
 
   it("scopes HTTPS authentication to github.server_url", () => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
-    writeConfig(
-      directory,
-      "https://github.enterprise.test/owner/template.git",
-    );
-    const spawn = vi.fn(() => ({ status: 0 }));
+    writeConfig(directory, "https://github.enterprise.test/owner/template.git");
+    const { spawn, updateCall } = mockSpawn();
     runUpdate({
       actionPath: "/unused",
       githubOutput: join(directory, "output.txt"),
@@ -861,47 +947,38 @@ describe("CLI package resolution and execution", () => {
       workspace: directory,
     });
 
-    const options = spawn.mock.calls[0][2];
-    expect(options.env.GIT_CONFIG_COUNT).toBe("1");
-    expect(options.env.GIT_CONFIG_KEY_0).toBe(
-      "http.https://github.enterprise.test/.extraheader",
-    );
-    expect(options.env.GIT_CONFIG_VALUE_0).toContain("basic ");
+    const { env } = updateCall();
+    expect(env["GIT_CONFIG_COUNT"]).toBe("1");
+    expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.enterprise.test/.extraheader");
+    expect(env["GIT_CONFIG_VALUE_0"]).toContain("basic ");
   });
 
   it.each([
-    [
-      "git@github.enterprise.test:owner/template.git",
-      "git@github.enterprise.test:",
-    ],
-    [
-      "ssh://git@github.enterprise.test/owner/template.git",
-      "ssh://git@github.enterprise.test/",
-    ],
-  ])("rewrites same-host SSH template transport %s to authenticated HTTPS", (repository, rewriteFrom) => {
-    const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
-    writeConfig(directory, repository);
-    const spawn = vi.fn(() => ({ status: 0 }));
-    runUpdate({
-      actionPath: "/unused",
-      githubOutput: join(directory, "output.txt"),
-      packageSpec: "patchworks@1.2.3",
-      serverUrl: "https://github.enterprise.test",
-      spawn,
-      token: "enterprise-token",
-      workspace: directory,
-    });
+    ["git@github.enterprise.test:owner/template.git", "git@github.enterprise.test:"],
+    ["ssh://git@github.enterprise.test/owner/template.git", "ssh://git@github.enterprise.test/"],
+  ])(
+    "rewrites same-host SSH template transport %s to authenticated HTTPS",
+    (repository, rewriteFrom) => {
+      const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
+      writeConfig(directory, repository);
+      const { spawn, updateCall } = mockSpawn();
+      runUpdate({
+        actionPath: "/unused",
+        githubOutput: join(directory, "output.txt"),
+        packageSpec: "patchworks@1.2.3",
+        serverUrl: "https://github.enterprise.test",
+        spawn,
+        token: "enterprise-token",
+        workspace: directory,
+      });
 
-    const options = spawn.mock.calls[0][2];
-    expect(options.env.GIT_CONFIG_COUNT).toBe("2");
-    expect(options.env.GIT_CONFIG_KEY_0).toBe(
-      "http.https://github.enterprise.test/.extraheader",
-    );
-    expect(options.env.GIT_CONFIG_KEY_1).toBe(
-      "url.https://github.enterprise.test/.insteadOf",
-    );
-    expect(options.env.GIT_CONFIG_VALUE_1).toBe(rewriteFrom);
-  });
+      const { env } = updateCall();
+      expect(env["GIT_CONFIG_COUNT"]).toBe("2");
+      expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.enterprise.test/.extraheader");
+      expect(env["GIT_CONFIG_KEY_1"]).toBe("url.https://github.enterprise.test/.insteadOf");
+      expect(env["GIT_CONFIG_VALUE_1"]).toBe(rewriteFrom);
+    },
+  );
 
   it.each([
     "https://github.enterprise.test.evil.example/owner/template.git",
@@ -910,11 +987,11 @@ describe("CLI package resolution and execution", () => {
   ])("never exposes the token to a template on another host: %s", (repository) => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
     writeConfig(directory, repository);
-    const spawn = vi.fn(() => ({ status: 0 }));
-    const previousGithubToken = process.env.GITHUB_TOKEN;
-    const previousPatchworksToken = process.env.PATCHWORKS_TOKEN;
-    process.env.GITHUB_TOKEN = "must-not-leak";
-    process.env.PATCHWORKS_TOKEN = "must-not-leak";
+    const { spawn, updateCall } = mockSpawn();
+    const previousGithubToken = process.env["GITHUB_TOKEN"];
+    const previousPatchworksToken = process.env["PATCHWORKS_TOKEN"];
+    process.env["GITHUB_TOKEN"] = "must-not-leak";
+    process.env["PATCHWORKS_TOKEN"] = "must-not-leak";
     try {
       runUpdate({
         actionPath: "/unused",
@@ -926,20 +1003,20 @@ describe("CLI package resolution and execution", () => {
         workspace: directory,
       });
     } finally {
-      if (previousGithubToken === undefined) delete process.env.GITHUB_TOKEN;
-      else process.env.GITHUB_TOKEN = previousGithubToken;
-      if (previousPatchworksToken === undefined) delete process.env.PATCHWORKS_TOKEN;
-      else process.env.PATCHWORKS_TOKEN = previousPatchworksToken;
+      if (previousGithubToken === undefined) delete process.env["GITHUB_TOKEN"];
+      else process.env["GITHUB_TOKEN"] = previousGithubToken;
+      if (previousPatchworksToken === undefined) delete process.env["PATCHWORKS_TOKEN"];
+      else process.env["PATCHWORKS_TOKEN"] = previousPatchworksToken;
     }
 
-    const options = spawn.mock.calls[0][2];
-    expect(JSON.stringify(options.env)).not.toContain("must-not-leak");
+    const { env } = updateCall();
+    expect(JSON.stringify(env)).not.toContain("must-not-leak");
   });
 
   it("runs without Git authentication and returns report metadata", () => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
     const githubOutput = join(directory, "output.txt");
-    const spawn = vi.fn(() => ({ status: 0 }));
+    const { spawn, updateCall } = mockSpawn();
     const result = runUpdate({
       actionPath: "/unused",
       githubOutput,
@@ -951,12 +1028,8 @@ describe("CLI package resolution and execution", () => {
 
     expect(result.resolvedPackage).toBe("patchworks@1.2.3");
     expect(result.reportPath).toMatch(/patchworks-action-.*report\.json$/);
-    expect(readFileSync(githubOutput, "utf8")).toContain(
-      `report_path<<`,
-    );
-    expect(spawn.mock.calls[0][2].env.npm_config_registry).toBe(
-      "https://registry.npmjs.org/",
-    );
+    expect(readFileSync(githubOutput, "utf8")).toContain(`report_path<<`);
+    expect(updateCall().env["npm_config_registry"]).toBe("https://registry.npmjs.org/");
   });
 
   it("surfaces package-runner process errors", () => {
@@ -968,7 +1041,7 @@ describe("CLI package resolution and execution", () => {
         actionPath: "/unused",
         githubOutput: join(directory, "output.txt"),
         packageSpec: "patchworks@1.2.3",
-        spawn: () => ({ error: failure, status: null }),
+        spawn: mockSpawn({ error: failure, status: null }).spawn,
         token: "",
         workspace: directory,
       }),
@@ -986,7 +1059,7 @@ describe("CLI package resolution and execution", () => {
         actionPath: "/unused",
         githubOutput: join(directory, "output.txt"),
         packageSpec: "patchworks@1.2.3",
-        spawn: () => ({ status }),
+        spawn: mockSpawn({ status }).spawn,
         token: "",
         workspace: directory,
       }),
@@ -1001,43 +1074,48 @@ describe("action metadata", () => {
       "${{ (inputs.token || env.GITHUB_TOKEN || github.token) != github.token }}";
 
     expect(action.split(tokenClassification)).toHaveLength(3);
-    expect(action).toContain(
-      "PATCHWORKS_SERVER_URL: ${{ github.server_url }}",
-    );
+    expect(action).toContain("PATCHWORKS_SERVER_URL: ${{ github.server_url }}");
     expect(action).not.toContain("inputs.token != '' ||");
   });
 
-  it("checks for an existing PR before checkout and rechecks immediately before the pinned writer", () => {
+  it("checks for an existing PR before checkout and supplies the snapshot to the checked-in publisher", () => {
     const action = readFileSync(new URL("../action.yml", import.meta.url), "utf8");
     const steps = action.split(/(?=^    - name:)/m);
     const preflightIndex = steps.findIndex((step) => step.includes('entrypoint.mjs" preflight'));
     const checkoutIndex = steps.findIndex((step) => step.includes("uses: actions/checkout@"));
-    const workflowsIndex = steps.findIndex((step) => step.includes('entrypoint.mjs" guard-workflows'));
-    const publishGuardIndex = steps.findIndex((step) => step.includes('entrypoint.mjs" guard-publish'));
-    const writerIndex = steps.findIndex((step) => step.includes("uses: peter-evans/create-pull-request@"));
+    const workflowsIndex = steps.findIndex((step) =>
+      step.includes('entrypoint.mjs" guard-workflows'),
+    );
+    const publishGuardIndex = steps.findIndex((step) =>
+      step.includes('entrypoint.mjs" guard-publish'),
+    );
+    const writerIndex = steps.findIndex((step) => step.includes('entrypoint.mjs" publish'));
 
     expect(preflightIndex).toBeGreaterThan(0);
     expect(checkoutIndex).toBeGreaterThan(preflightIndex);
     expect(workflowsIndex).toBeGreaterThan(checkoutIndex);
     expect(publishGuardIndex).toBeGreaterThan(workflowsIndex);
     expect(writerIndex).toBe(publishGuardIndex + 1);
-    expect(steps[publishGuardIndex]).toContain(
+    const publishGuard = steps[publishGuardIndex];
+    const writer = steps[writerIndex];
+    assert.ok(publishGuard && writer);
+    const writerCondition = writer.match(/^      if: .*$/m);
+    assert.ok(writerCondition);
+    expect(publishGuard).toContain(
       "PATCHWORKS_EXPECTED_BRANCH: ${{ steps.preflight.outputs.branch_snapshot }}",
     );
-    expect(steps[publishGuardIndex]).toContain(steps[writerIndex].match(/^      if: .*$/m)[0]);
-    expect(steps[writerIndex]).toContain(
-      "uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1",
+    expect(publishGuard).toContain(writerCondition[0]);
+    expect(writer).toContain(
+      "PATCHWORKS_EXPECTED_BRANCH: ${{ steps.preflight.outputs.branch_snapshot }}",
     );
   });
 });
 
 describe("git status parsing", () => {
   it("parses rename and copy records, de-duplicates paths, and sorts output", () => {
-    const spawn = vi.fn(() => ({
-      status: 0,
-      stdout:
-        "R  new.txt\0old.txt\0C  copied.txt\0source.txt\0?? z.txt\0?? old.txt\0",
-    }));
+    const { spawn, calls } = mockSpawn({
+      stdout: "R  new.txt\0old.txt\0C  copied.txt\0source.txt\0?? z.txt\0?? old.txt\0",
+    });
 
     expect(readChangedPaths("/workspace", spawn)).toEqual([
       "copied.txt",
@@ -1046,48 +1124,40 @@ describe("git status parsing", () => {
       "source.txt",
       "z.txt",
     ]);
-    expect(spawn).toHaveBeenCalledWith(
+    expect(calls).toHaveBeenCalledWith(
       "git",
       ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
       { cwd: "/workspace", encoding: "utf8" },
     );
   });
 
-  it.each(["??x\0", "A file.txt\0"])(
-    "rejects malformed porcelain output %j",
-    (stdout) => {
-      expect(() =>
-        readChangedPaths("/workspace", () => ({ status: 0, stdout })),
-      ).toThrow("Unable to parse git status output safely");
-    },
-  );
+  it.each(["??x\0", "A file.txt\0"])("rejects malformed porcelain output %j", (stdout) => {
+    expect(() => readChangedPaths("/workspace", mockSpawn({ stdout }).spawn)).toThrow(
+      "Unable to parse git status output safely",
+    );
+  });
 
   it("rejects a rename record without its source path", () => {
     expect(() =>
-      readChangedPaths("/workspace", () => ({
-        status: 0,
-        stdout: "R  new.txt\0",
-      })),
+      readChangedPaths("/workspace", mockSpawn({ stdout: "R  new.txt\0" }).spawn),
     ).toThrow("rename or copy without a source path");
   });
 
   it("surfaces git process errors and unsuccessful statuses", () => {
     const failure = new Error("git missing");
     expect(() =>
-      readChangedPaths("/workspace", () => ({ error: failure, status: null })),
+      readChangedPaths("/workspace", mockSpawn({ error: failure, status: null }).spawn),
     ).toThrow(failure);
-    expect(() =>
-      readChangedPaths("/workspace", () => ({ status: 128 })),
-    ).toThrow("git status failed with status 128");
-    expect(() =>
-      readChangedPaths("/workspace", () => ({ status: null })),
-    ).toThrow("git status failed with status unknown");
+    expect(() => readChangedPaths("/workspace", mockSpawn({ status: 128 }).spawn)).toThrow(
+      "git status failed with status 128",
+    );
+    expect(() => readChangedPaths("/workspace", mockSpawn({ status: null }).spawn)).toThrow(
+      "git status failed with status unknown",
+    );
   });
 
   it("treats missing successful stdout as a clean worktree", () => {
-    expect(
-      readChangedPaths("/workspace", () => ({ status: 0 })),
-    ).toEqual([]);
+    expect(readChangedPaths("/workspace", mockSpawn({ stdout: null }).spawn)).toEqual([]);
   });
 });
 
@@ -1109,27 +1179,23 @@ describe("report collection", () => {
         status: "conflicts",
       }),
     );
-    const spawn = vi.fn(() => ({
-      status: 0,
+    const { spawn } = mockSpawn({
       stdout:
         " M .github/workflows/ci.yml\0?? .patchworks-rejects/bbbbbbb.patch\0?? conflict.txt.rej\0?? odd\\nname.txt\0",
-    }));
+    });
 
     const result = collectReport({ reportPath, spawn, workspace: directory });
 
     expect(result.outputs).toMatchObject({
       has_rejects: "true",
       had_conflicts: "true",
-      reject_files_json:
-        '[".patchworks-rejects/bbbbbbb.patch","conflict.txt.rej"]',
+      reject_files_json: '[".patchworks-rejects/bbbbbbb.patch","conflict.txt.rej"]',
       status: "conflicts",
       workflow_changes: "true",
       workflow_files_json: '[".github/workflows/ci.yml"]',
     });
     expect(result.outputs.engine_status).toBe("conflicts");
-    expect(result.outputs.pr_body).toContain(
-      "- `.patchworks-rejects/bbbbbbb.patch`",
-    );
+    expect(result.outputs.pr_body).toContain("- `.patchworks-rejects/bbbbbbb.patch`");
     expect(result.outputs.pr_body).toContain("- `conflict.txt.rej`");
     expect(result.outputs.pr_body).not.toContain("- None");
     expect(result.outputs.pr_body).toContain("## Metadata");
@@ -1155,7 +1221,7 @@ describe("report collection", () => {
 
     const result = collectReport({
       reportPath,
-      spawn: () => ({ status: 0, stdout: " M .patchworks.json\0" }),
+      spawn: mockSpawn({ stdout: " M .patchworks.json\0" }).spawn,
       workspace: directory,
     });
 
@@ -1167,9 +1233,7 @@ describe("report collection", () => {
       reject_files_json: '[".patchworks-rejects/commit.patch"]',
       status: "conflicts",
     });
-    expect(result.outputs.pr_body).toContain(
-      "- `.patchworks-rejects/commit.patch`",
-    );
+    expect(result.outputs.pr_body).toContain("- `.patchworks-rejects/commit.patch`");
   });
 
   it("does not downgrade an engine conflict when no artifact path is available", () => {
@@ -1190,7 +1254,7 @@ describe("report collection", () => {
 
     const result = collectReport({
       reportPath,
-      spawn: () => ({ status: 0, stdout: " M .patchworks.json\0" }),
+      spawn: mockSpawn({ stdout: " M .patchworks.json\0" }).spawn,
       workspace: directory,
     });
 
@@ -1220,7 +1284,7 @@ describe("report collection", () => {
     );
     const result = collectReport({
       reportPath,
-      spawn: () => ({ status: 0, stdout: "" }),
+      spawn: mockSpawn().spawn,
       workspace: directory,
     });
     expect(result.outputs.has_changes).toBe("false");
@@ -1233,7 +1297,9 @@ describe("report collection", () => {
     expect(() =>
       collectReport({
         reportPath: join(directory, "missing.json"),
-        spawn: vi.fn(),
+        spawn: () => {
+          throw new Error("Unexpected git status for a missing report");
+        },
         workspace: directory,
       }),
     ).toThrow("did not produce a valid report");
@@ -1243,13 +1309,13 @@ describe("report collection", () => {
       ["null.json", "null", "must be a JSON object"],
       ["array.json", "[]", "must be a JSON object"],
       ["string.json", '"report"', "must be a JSON object"],
-    ]) {
+    ] as const) {
       const reportPath = join(directory, name);
       writeFileSync(reportPath, contents);
       expect(() =>
         collectReport({
           reportPath,
-          spawn: () => ({ status: 0, stdout: "" }),
+          spawn: mockSpawn().spawn,
           workspace: directory,
         }),
       ).toThrow(message);
@@ -1263,7 +1329,7 @@ describe("report collection", () => {
     expect(() =>
       collectReport({
         reportPath,
-        spawn: () => ({ status: 0, stdout: "" }),
+        spawn: mockSpawn().spawn,
         workspace: directory,
       }),
     ).toThrow("missing commitMessage");
@@ -1275,7 +1341,7 @@ describe("report collection", () => {
     expect(() =>
       collectReport({
         reportPath,
-        spawn: () => ({ status: 0, stdout: "" }),
+        spawn: mockSpawn().spawn,
         workspace: directory,
       }),
     ).toThrow("missing prTitle");
@@ -1301,7 +1367,7 @@ describe("report collection", () => {
 
     const result = collectReport({
       reportPath,
-      spawn: () => ({ status: 0, stdout: "" }),
+      spawn: mockSpawn().spawn,
       workspace: directory,
     });
     expect(result.outputs).toMatchObject({
@@ -1332,11 +1398,10 @@ describe("report collection", () => {
 
     const result = collectReport({
       reportPath,
-      spawn: () => ({
-        status: 0,
+      spawn: mockSpawn({
         stdout:
           " M regular.txt\0 M .github/workflows/CI.YAML\0 M .github/workflows/readme.md\0 M other/workflow.yml\0",
-      }),
+      }).spawn,
       workspace: directory,
     });
     expect(result.outputs).toMatchObject({
@@ -1354,17 +1419,13 @@ describe("report collection", () => {
 describe("workflow file parsing", () => {
   it("parses only string entries and defaults empty input", () => {
     expect(parseWorkflowFiles("")).toEqual([]);
-    expect(
-      parseWorkflowFiles(
-        JSON.stringify([".github/workflows/ci.yml", 42, null, {}]),
-      ),
-    ).toEqual([".github/workflows/ci.yml"]);
+    expect(parseWorkflowFiles(JSON.stringify([".github/workflows/ci.yml", 42, null, {}]))).toEqual([
+      ".github/workflows/ci.yml",
+    ]);
     expect(parseWorkflowFiles(JSON.stringify({ file: "ci.yml" }))).toEqual([]);
   });
 
   it("rejects malformed JSON", () => {
-    expect(() => parseWorkflowFiles("not json")).toThrow(
-      /JSON|Unexpected token/,
-    );
+    expect(() => parseWorkflowFiles("not json")).toThrow(/JSON|Unexpected token/);
   });
 });

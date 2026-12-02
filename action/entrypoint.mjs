@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { publishUpdate } from "./publisher.mjs";
 import {
   appendSummary,
   collectReport,
@@ -13,25 +14,28 @@ import {
   writeWarning,
 } from "./runtime.mjs";
 
-const mode = process.argv[2];
+const mode = process.argv[2] ?? "";
 
 function githubContext() {
+  const { PATCHWORKS_API_URL, PATCHWORKS_BRANCH, PATCHWORKS_REPOSITORY, PATCHWORKS_TOKEN } =
+    process.env;
   return {
-    apiUrl: process.env.PATCHWORKS_API_URL || "https://api.github.com",
-    branch: process.env.PATCHWORKS_BRANCH || "patchworks/update",
-    repository: process.env.PATCHWORKS_REPOSITORY || "",
-    token: process.env.PATCHWORKS_TOKEN || "",
+    apiUrl: PATCHWORKS_API_URL || "https://api.github.com",
+    branch: PATCHWORKS_BRANCH || "patchworks/update",
+    repository: PATCHWORKS_REPOSITORY || "",
+    token: PATCHWORKS_TOKEN || "",
   };
 }
 
 async function main() {
   switch (mode) {
     case "preflight": {
+      const { PATCHWORKS_CUSTOM_TOKEN, GITHUB_OUTPUT } = process.env;
       const result = await preflight({
         ...githubContext(),
-        customToken: process.env.PATCHWORKS_CUSTOM_TOKEN === "true",
+        customToken: PATCHWORKS_CUSTOM_TOKEN === "true",
       });
-      writeCommandFile(process.env.GITHUB_OUTPUT, result.outputs);
+      writeCommandFile(GITHUB_OUTPUT, result.outputs);
       if (result.message) {
         if (result.blocked) writeError(result.message);
         else if (result.outputs.skip === "true") console.log(result.message);
@@ -42,25 +46,35 @@ async function main() {
     }
 
     case "update": {
+      const {
+        GITHUB_OUTPUT,
+        PATCHWORKS_ACTION_PATH,
+        PATCHWORKS_PACKAGE,
+        PATCHWORKS_SERVER_URL,
+        PATCHWORKS_TOKEN,
+        PATCHWORKS_WORKSPACE,
+      } = process.env;
       const { resolvedPackage } = runUpdate({
-        actionPath: process.env.PATCHWORKS_ACTION_PATH || "",
-        githubOutput: process.env.GITHUB_OUTPUT,
-        packageSpec: process.env.PATCHWORKS_PACKAGE || "",
-        serverUrl: process.env.PATCHWORKS_SERVER_URL || "https://github.com",
-        token: process.env.PATCHWORKS_TOKEN || "",
-        workspace: process.env.PATCHWORKS_WORKSPACE || process.cwd(),
+        actionPath: PATCHWORKS_ACTION_PATH || "",
+        githubOutput: GITHUB_OUTPUT,
+        packageSpec: PATCHWORKS_PACKAGE || "",
+        serverUrl: PATCHWORKS_SERVER_URL || "https://github.com",
+        token: PATCHWORKS_TOKEN || "",
+        workspace: PATCHWORKS_WORKSPACE || process.cwd(),
       });
       console.log(`Executed ${resolvedPackage}`);
       return;
     }
 
     case "collect": {
+      const { PATCHWORKS_REPORT, PATCHWORKS_WORKSPACE, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY } =
+        process.env;
       const result = collectReport({
-        reportPath: process.env.PATCHWORKS_REPORT || "",
-        workspace: process.env.PATCHWORKS_WORKSPACE || process.cwd(),
+        reportPath: PATCHWORKS_REPORT || "",
+        workspace: PATCHWORKS_WORKSPACE || process.cwd(),
       });
-      writeCommandFile(process.env.GITHUB_OUTPUT, result.outputs);
-      appendSummary(process.env.GITHUB_STEP_SUMMARY, result.summary);
+      writeCommandFile(GITHUB_OUTPUT, result.outputs);
+      appendSummary(GITHUB_STEP_SUMMARY, result.summary);
       if (result.outputs.had_conflicts === "true") {
         writeWarning(
           "Patchworks produced reject artifacts. Resolve and remove every legacy .rej file and the current .patchworks-rejects/<commit>/ artifact tree before merging the pull request.",
@@ -70,11 +84,10 @@ async function main() {
     }
 
     case "guard-workflows": {
+      const { PATCHWORKS_CUSTOM_TOKEN, PATCHWORKS_WORKFLOW_FILES_JSON } = process.env;
       const result = guardWorkflowChanges({
-        customToken: process.env.PATCHWORKS_CUSTOM_TOKEN === "true",
-        workflowFiles: parseWorkflowFiles(
-          process.env.PATCHWORKS_WORKFLOW_FILES_JSON || "[]",
-        ),
+        customToken: PATCHWORKS_CUSTOM_TOKEN === "true",
+        workflowFiles: parseWorkflowFiles(PATCHWORKS_WORKFLOW_FILES_JSON || "[]"),
       });
       if (result.blocked) {
         writeError(result.message);
@@ -86,8 +99,39 @@ async function main() {
     case "guard-publish": {
       await guardPublish({
         ...githubContext(),
-        expectedBranch: process.env.PATCHWORKS_EXPECTED_BRANCH || "",
+        expectedBranch: process.env["PATCHWORKS_EXPECTED_BRANCH"] || "",
       });
+      return;
+    }
+
+    case "publish": {
+      const {
+        GITHUB_OUTPUT,
+        PATCHWORKS_AUTHOR,
+        PATCHWORKS_BASE,
+        PATCHWORKS_PR_BODY,
+        PATCHWORKS_COMMIT_MESSAGE,
+        PATCHWORKS_COMMITTER,
+        PATCHWORKS_EXPECTED_BRANCH,
+        PATCHWORKS_REJECT_FILES_JSON,
+        PATCHWORKS_SERVER_URL,
+        PATCHWORKS_PR_TITLE,
+        PATCHWORKS_WORKSPACE,
+      } = process.env;
+      const outputs = await publishUpdate({
+        ...githubContext(),
+        author: PATCHWORKS_AUTHOR || "",
+        base: PATCHWORKS_BASE || "",
+        body: PATCHWORKS_PR_BODY || "",
+        commitMessage: PATCHWORKS_COMMIT_MESSAGE || "",
+        committer: PATCHWORKS_COMMITTER || "",
+        expectedBranch: PATCHWORKS_EXPECTED_BRANCH || "",
+        rejectFiles: parseWorkflowFiles(PATCHWORKS_REJECT_FILES_JSON || "[]"),
+        serverUrl: PATCHWORKS_SERVER_URL || "https://github.com",
+        title: PATCHWORKS_PR_TITLE || "",
+        workspace: PATCHWORKS_WORKSPACE || process.cwd(),
+      });
+      writeCommandFile(GITHUB_OUTPUT, outputs);
       return;
     }
 

@@ -2,10 +2,34 @@
   "name": "patchworks",
   "version": "0.1.4",
   "description": "Keep a repository synchronized with its template one commit at a time.",
-  "type": "module",
+  "keywords": [
+    "git",
+    "github-actions",
+    "patchworks",
+    "synchronization",
+    "template"
+  ],
+  "homepage": "https://patchworks.dev",
+  "bugs": {
+    "url": "https://github.com/ludicroushq/patchworks/issues"
+  },
+  "license": "MIT",
+  "author": "ludicrous LLC",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ludicroushq/patchworks.git",
+    "directory": "packages/patchworks"
+  },
   "bin": {
     "patchworks": "./dist/index.mjs"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": true,
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.mts",
@@ -22,46 +46,25 @@
     },
     "./package.json": "./package.json"
   },
-  "sideEffects": true,
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
-  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsdown",
     "clean": "rm -rf dist tsconfig.tsbuildinfo",
     "dev": "tsdown --watch",
     "test": "vitest run --config vitest.config.ts",
     "test:coverage": "vitest run --config vitest.config.ts --coverage",
-    "typecheck": "tsc --project tsconfig.json --noEmit"
+    "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project test/tsconfig.json"
   },
   "dependencies": {
     "@drizzle-team/brocli": "^0.11.0",
     "chalk": "^5.4.1"
   },
-  "publishConfig": {
-    "access": "public"
+  "devDependencies": {
+    "@types/node": "18.19.130"
   },
   "engines": {
     "node": ">=18"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/ludicroushq/patchworks.git",
-    "directory": "packages/patchworks"
-  },
-  "keywords": [
-    "patchworks",
-    "template",
-    "synchronization",
-    "git",
-    "github-actions"
-  ],
-  "author": "ludicrous LLC",
-  "license": "MIT",
-  "bugs": {
-    "url": "https://github.com/ludicroushq/patchworks/issues"
-  },
-  "homepage": "https://patchworks.dev"
+  }
 }

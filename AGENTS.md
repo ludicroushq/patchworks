@@ -18,7 +18,7 @@
 
 ## Tooling
 
-- Use Bun 1.4.4 or newer for repository development. `.mise.toml` pins the
+- Use Bun 1.4.4 or newer for repository development. `mise.toml` pins the
   expected Bun and Node versions.
 - `bun run build` builds the CLI with tsdown, then the docs with Next.js.
 - `bun run lint` runs Oxlint, and `bun run typecheck` checks the workspaces and

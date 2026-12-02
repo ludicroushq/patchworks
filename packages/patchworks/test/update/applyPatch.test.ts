@@ -1,18 +1,15 @@
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  applyPatchSafely,
-  type CommandResult,
-  type GitRunner,
-} from "../../src/update/index.js";
+import type { CommandResult, GitRunner } from "../../src/core/git.js";
+import { applyPatch, preparePatchPaths } from "../../src/update/patch.js";
 
 function result(code: number, stdout = "", stderr = ""): CommandResult {
   return { code, stdout, stderr };
 }
 
-describe("applyPatchSafely", () => {
+describe("applyPatch", () => {
   let workspace: string;
   let patchFile: string;
 
@@ -32,27 +29,19 @@ describe("applyPatchSafely", () => {
       .mockResolvedValueOnce(result(0))
       .mockResolvedValueOnce(result(0));
 
-    const applied = await applyPatchSafely(patchFile, runner, {
-      workspace,
-      nextCommit: "a".repeat(40),
+    const applied = await applyPatch(workspace, patchFile, "a".repeat(40), [], runner, {
+      artifactFiles: [],
+      artifactDirectories: [],
     });
 
     expect(applied).toEqual({
       alreadyApplied: false,
       hadConflicts: false,
       rejectArtifacts: [],
-      stagedPaths: [],
     });
     expect(runner).toHaveBeenNthCalledWith(
       1,
-      [
-        "apply",
-        "--check",
-        "--index",
-        "--binary",
-        "--whitespace=nowarn",
-        patchFile,
-      ],
+      ["apply", "--check", "--index", "--binary", "--whitespace=nowarn", patchFile],
       { allowFailure: true },
     );
     expect(runner).toHaveBeenNthCalledWith(2, [
@@ -71,15 +60,14 @@ describe("applyPatchSafely", () => {
       .mockResolvedValueOnce(result(0));
 
     await expect(
-      applyPatchSafely(patchFile, runner, {
-        workspace,
-        nextCommit: "b".repeat(40),
+      applyPatch(workspace, patchFile, "b".repeat(40), [], runner, {
+        artifactFiles: [],
+        artifactDirectories: [],
       }),
     ).resolves.toEqual({
       alreadyApplied: true,
       hadConflicts: false,
       rejectArtifacts: [],
-      stagedPaths: [],
     });
     expect(runner).toHaveBeenCalledTimes(2);
   });
@@ -92,52 +80,33 @@ describe("applyPatchSafely", () => {
       .mockResolvedValueOnce(result(1, "", "patch failed"));
     const commit = "c".repeat(40);
 
-    const applied = await applyPatchSafely(patchFile, runner, {
-      workspace,
-      nextCommit: commit,
-    });
+    const recovery = { artifactFiles: [], artifactDirectories: [] };
+    const applied = await applyPatch(workspace, patchFile, commit, [], runner, recovery);
 
     expect(applied).toEqual({
       alreadyApplied: false,
       hadConflicts: true,
       conflictArtifact: `.patchworks-rejects/${commit}/template.patch`,
       rejectArtifacts: [`.patchworks-rejects/${commit}/template.patch`],
-      stagedPaths: [],
       diagnostic: "patch failed",
     });
     expect(
-      await readFile(
-        path.join(
-          workspace,
-          ".patchworks-rejects",
-          commit,
-          "template.patch",
-        ),
-        "utf8",
-      ),
+      await readFile(path.join(workspace, ".patchworks-rejects", commit, "template.patch"), "utf8"),
     ).toBe("patch contents\n");
+    expect(recovery.artifactFiles).toEqual(applied.rejectArtifacts);
   });
 
   it("never overwrites an existing conflict artifact", async () => {
     const runner = vi.fn<GitRunner>().mockResolvedValue(result(1));
     const commit = "d".repeat(40);
-    await import("node:fs/promises").then(({ mkdir }) =>
-      mkdir(path.join(workspace, ".patchworks-rejects", commit), {
-        recursive: true,
-      }),
-    );
-    const artifact = path.join(
-      workspace,
-      ".patchworks-rejects",
-      commit,
-      "template.patch",
-    );
+    await mkdir(path.join(workspace, ".patchworks-rejects", commit), { recursive: true });
+    const artifact = path.join(workspace, ".patchworks-rejects", commit, "template.patch");
     await writeFile(artifact, "keep me\n");
 
-    await expect(
-      applyPatchSafely(patchFile, runner, { workspace, nextCommit: commit }),
-    ).rejects.toThrow("Refusing to overwrite existing conflict artifacts");
+    await expect(preparePatchPaths(workspace, [], commit, runner)).rejects.toThrow(
+      "Refusing to overwrite existing conflict artifacts",
+    );
     expect(await readFile(artifact, "utf8")).toBe("keep me\n");
-    await expect(access(artifact)).resolves.toBeUndefined();
+    expect(runner).not.toHaveBeenCalled();
   });
 });

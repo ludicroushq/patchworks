@@ -1,0 +1,12 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": false,
+    "declarationMap": false,
+    "noEmit": true,
+    // Test tooling uses the repository's Node version.
+    "typeRoots": ["../../../node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": ["**/*.ts"]
+}

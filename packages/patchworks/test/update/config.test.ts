@@ -1,13 +1,4 @@
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  stat,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -60,17 +51,10 @@ describe("Patchworks config I/O", () => {
 
   it("rejects directories and oversized config files", async () => {
     await mkdir(path.join(workspace, ".patchworks.json"));
-    await expect(readPatchworksConfig(workspace)).rejects.toThrow(
-      "must be a regular file",
-    );
+    await expect(readPatchworksConfig(workspace)).rejects.toThrow("must be a regular file");
     await rm(path.join(workspace, ".patchworks.json"), { recursive: true });
-    await writeFile(
-      path.join(workspace, ".patchworks.json"),
-      " ".repeat(1024 * 1024 + 1),
-    );
-    await expect(readPatchworksConfig(workspace)).rejects.toThrow(
-      "safety limit",
-    );
+    await writeFile(path.join(workspace, ".patchworks.json"), " ".repeat(1024 * 1024 + 1));
+    await expect(readPatchworksConfig(workspace)).rejects.toThrow("safety limit");
   });
 
   it("refuses to replace a symlink target", async () => {
@@ -79,9 +63,9 @@ describe("Patchworks config I/O", () => {
     await writeFile(outside, "outside\n");
     await symlink("outside.json", configPath);
 
-    await expect(
-      writePatchworksConfig(configPath, validConfig, 0o644),
-    ).rejects.toThrow("unsafe .patchworks.json path");
+    await expect(writePatchworksConfig(configPath, validConfig, 0o644)).rejects.toThrow(
+      "unsafe .patchworks.json path",
+    );
     expect(await readFile(outside, "utf8")).toBe("outside\n");
   });
 

@@ -15,14 +15,14 @@ function truncate(value: string, length: number): string {
 }
 
 function escapeCode(value: string): string {
-  return JSON.stringify(value)
-    .slice(1, -1)
-    .replaceAll("`", "\\`")
-    .replaceAll("@", "@\u200b");
+  return JSON.stringify(value).slice(1, -1).replaceAll("`", "\\`").replaceAll("@", "@\u200b");
 }
 
 export function parseGithubSlug(repositoryUrl: string): string | null {
-  const cleaned = repositoryUrl.trim().replace(/\.git$/, "").replace(/\/+$/, "");
+  const cleaned = repositoryUrl
+    .trim()
+    .replace(/\.git$/, "")
+    .replace(/\/+$/, "");
   let slug: string | undefined;
 
   if (cleaned.startsWith("git@github.com:")) {
@@ -46,10 +46,7 @@ export function parseGithubSlug(repositoryUrl: string): string | null {
   return slug;
 }
 
-export function toCommitUrl(
-  repositoryUrl: string,
-  commit: string,
-): string | null {
+export function toCommitUrl(repositoryUrl: string, commit: string): string | null {
   const slug = parseGithubSlug(repositoryUrl);
   return slug ? `https://github.com/${slug}/commit/${commit}` : null;
 }
@@ -60,9 +57,7 @@ export function toCompareUrl(
   toCommit: string,
 ): string | null {
   const slug = parseGithubSlug(repositoryUrl);
-  return slug
-    ? `https://github.com/${slug}/compare/${fromCommit}...${toCommit}`
-    : null;
+  return slug ? `https://github.com/${slug}/compare/${fromCommit}...${toCommit}` : null;
 }
 
 export type BuildPullRequestBodyInput = {
@@ -79,9 +74,7 @@ export type BuildPullRequestBodyInput = {
 };
 
 export function buildPullRequestBody(input: BuildPullRequestBodyInput): string {
-  const subject = escapeMarkdown(
-    truncate(input.commitSubject.trim() || "(no subject)", 300),
-  );
+  const subject = escapeMarkdown(truncate(input.commitSubject.trim() || "(no subject)", 300));
   const commitBody = truncate(input.commitBody?.trim() ?? "", 4_000);
   const safeBody = commitBody
     .split(/\r?\n/)
@@ -90,17 +83,10 @@ export function buildPullRequestBody(input: BuildPullRequestBodyInput): string {
   const rejects =
     input.rejectFiles.length === 0
       ? "- None"
-      : input.rejectFiles
-          .map((file) => `- \`${escapeCode(file)}\``)
-          .join("\n");
-  const diffLink = input.compareUrl
-    ? `- Diff: ${input.compareUrl}`
-    : input.commitUrl
-      ? `- Commit: ${input.commitUrl}`
-      : null;
-  const mode = input.rebased
-    ? "- Mode: explicit rewritten-history rebase"
-    : null;
+      : input.rejectFiles.map((file) => `- \`${escapeCode(file)}\``).join("\n");
+  const commitLink = input.commitUrl ? `- Commit: ${input.commitUrl}` : null;
+  const diffLink = input.compareUrl ? `- Diff: ${input.compareUrl}` : commitLink;
+  const mode = input.rebased ? "- Mode: explicit rewritten-history rebase" : null;
 
   return [
     "## Changes",

@@ -10,7 +10,7 @@ export type TestRepository = {
   firstCommit: string;
 };
 
-export async function run(
+async function run(
   command: string,
   args: readonly string[],
   cwd: string,
@@ -24,8 +24,12 @@ export async function run(
     });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr.push(chunk);
+    });
     child.on("error", reject);
     child.on("close", (code) => {
       const result = {
@@ -34,11 +38,7 @@ export async function run(
         code: code ?? 1,
       };
       if (result.code !== 0 && !allowFailure) {
-        reject(
-          new Error(
-            `${command} ${args.join(" ")} failed (${result.code}): ${result.stderr}`,
-          ),
-        );
+        reject(new Error(`${command} ${args.join(" ")} failed (${result.code}): ${result.stderr}`));
         return;
       }
       resolve(result);
@@ -46,16 +46,11 @@ export async function run(
   });
 }
 
-export async function git(
-  cwd: string,
-  ...args: string[]
-): Promise<string> {
+export async function git(cwd: string, ...args: string[]): Promise<string> {
   return (await run("git", args, cwd)).stdout;
 }
 
-export async function initializeGitRepository(
-  repository: string,
-): Promise<void> {
+export async function initializeGitRepository(repository: string): Promise<void> {
   await mkdir(repository, { recursive: true });
   await git(repository, "init", "--initial-branch=main");
   await git(repository, "config", "user.name", "Patchworks Test");
@@ -64,10 +59,7 @@ export async function initializeGitRepository(
   await git(repository, "config", "core.hooksPath", "/dev/null");
 }
 
-export async function commitAll(
-  repository: string,
-  message: string,
-): Promise<string> {
+export async function commitAll(repository: string, message: string): Promise<string> {
   await git(repository, "add", "-A");
   await git(repository, "commit", "-m", message);
   return git(repository, "rev-parse", "HEAD");

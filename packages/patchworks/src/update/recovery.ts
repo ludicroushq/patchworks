@@ -1,14 +1,153 @@
-import { rmdir, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, open, readFile, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import process from "node:process";
+import { isErrnoException, pathState } from "../core/filesystem.js";
 import type { GitRunner } from "../core/git.js";
-import {
-  assertSafeAncestors,
-  pathState,
-  resolveSafePath,
-  type PatchRecovery,
-  type PreparedPatchPath,
-} from "./patch.js";
+import { replacePatchworksConfig, writePatchworksConfig } from "./config.js";
+import type { PatchworksConfigFile } from "./config.js";
+import { applyPatch, assertSafeAncestors, preparePatchPaths, resolveSafePath } from "./patch.js";
+import type { PatchApplicationResult, PatchRecovery, PreparedPatchPath } from "./patch.js";
+import type { UpdatePatch } from "./plan.js";
 
-export async function attemptCleanup(
+const LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
+
+async function acquireRunLock(
+  workspace: string,
+  gitRunner: GitRunner,
+): Promise<() => Promise<void>> {
+  const gitPath = await gitRunner(["rev-parse", "--git-path", "patchworks.lock"]);
+  const value = gitPath.stdout.trim();
+  const lockPath = path.isAbsolute(value) ? value : path.resolve(workspace, value);
+  const token = `${process.pid}:${randomUUID()}`;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const handle = await open(lockPath, "wx", 0o600);
+      await handle.writeFile(
+        `${JSON.stringify({ token, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
+      );
+      await handle.close();
+
+      return async () => {
+        try {
+          const contents = await readFile(lockPath, "utf8");
+          const parsed: unknown = JSON.parse(contents);
+          if (parsed === null) {
+            throw new Error(`Expected a JSON object in the update lock at ${lockPath}, found null`);
+          }
+          if (typeof parsed === "object" && "token" in parsed && parsed.token === token) {
+            await unlink(lockPath);
+          }
+        } catch (error) {
+          if (!isErrnoException(error) || error.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      };
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "EEXIST") {
+        throw error;
+      }
+
+      const lockStat = await stat(lockPath);
+      if (Date.now() - lockStat.mtimeMs <= LOCK_MAX_AGE_MS || attempt > 0) {
+        throw new Error(
+          `Another Patchworks update appears to be running (${lockPath}). If it is not, remove this lock file and retry.`,
+          { cause: error },
+        );
+      }
+      await unlink(lockPath);
+    }
+  }
+
+  throw new Error("Unable to acquire the Patchworks update lock");
+}
+
+export async function beginUpdateTransaction(workspace: string, gitRunner: GitRunner) {
+  const releaseLock = await acquireRunLock(workspace, gitRunner);
+  const temporaryRefs: string[] = [];
+  let temporaryDirectory: string | undefined;
+  let preparedPaths: PreparedPatchPath[] = [];
+  const patchRecovery: PatchRecovery = { artifactFiles: [], artifactDirectories: [] };
+  let configToRestore: PatchworksConfigFile | undefined;
+  const failures: string[] = [];
+
+  async function release(): Promise<string[]> {
+    if (temporaryDirectory) {
+      const directory = temporaryDirectory;
+      await attemptCleanup(failures, "Remove temporary patch directory", () =>
+        rm(directory, { recursive: true, force: true }),
+      );
+    }
+    for (const reference of temporaryRefs) {
+      await attemptCleanup(failures, `Remove temporary ref ${reference}`, () =>
+        gitRunner(["update-ref", "-d", reference]),
+      );
+    }
+    await attemptCleanup(failures, "Release the update lock", releaseLock);
+    return failures;
+  }
+
+  return {
+    trackTemporaryRef: (reference: string): void => {
+      temporaryRefs.push(reference);
+    },
+    async prepareAndApplyPatch(patch: UpdatePatch): Promise<PatchApplicationResult> {
+      const { diff, gitlinkPaths, nextCommit, patchPaths } = patch;
+      if (diff.length === 0) {
+        return { alreadyApplied: false, hadConflicts: false, rejectArtifacts: [] };
+      }
+
+      temporaryDirectory = await mkdtemp(path.join(tmpdir(), "patchworks-"));
+      const patchFile = path.join(temporaryDirectory, `${nextCommit}.patch`);
+      await writeFile(patchFile, diff, { encoding: "utf8", flag: "wx" });
+      preparedPaths = await preparePatchPaths(
+        workspace,
+        patchPaths,
+        nextCommit,
+        gitRunner,
+        gitlinkPaths,
+      );
+      return applyPatch(workspace, patchFile, nextCommit, preparedPaths, gitRunner, patchRecovery);
+    },
+    async recordConfig(configFile: PatchworksConfigFile, nextCommit: string): Promise<void> {
+      await writePatchworksConfig(
+        configFile.path,
+        { ...configFile.config, commit: nextCommit },
+        configFile.mode,
+      );
+      configToRestore = configFile;
+    },
+    release,
+    async rollback(error: unknown): Promise<never> {
+      try {
+        if (configToRestore) {
+          const { path: configPath, contents, mode } = configToRestore;
+          await attemptCleanup(failures, "Restore .patchworks.json", () =>
+            replacePatchworksConfig(configPath, contents, mode),
+          );
+        }
+        await attemptCleanup(failures, "Restore patch paths", () =>
+          rollbackPatch(workspace, preparedPaths, patchRecovery, gitRunner, failures),
+        );
+      } finally {
+        await release();
+      }
+      if (failures.length > 0) {
+        const original = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `${original}\n\nPatchworks recovery or cleanup also failed:\n${failures.join("\n")}`,
+          { cause: error },
+        );
+      }
+      throw error;
+    },
+  };
+}
+
+async function attemptCleanup(
   failures: string[],
   step: string,
   cleanup: () => Promise<unknown>,
@@ -38,14 +177,14 @@ async function removeGeneratedPath(
       await unlink(target);
     }
   } catch (error) {
-    const { code } = error as NodeJS.ErrnoException;
+    const code = isErrnoException(error) ? error.code : undefined;
     if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") {
       throw error;
     }
   }
 }
 
-export async function rollbackPatch(
+async function rollbackPatch(
   workspace: string,
   preparedPaths: readonly PreparedPatchPath[],
   recovery: PatchRecovery,
@@ -110,9 +249,7 @@ export async function rollbackPatch(
     );
   }
   for (const file of recovery.artifactFiles) {
-    await attemptCleanup(failures, `Remove ${file}`, () =>
-      removeGeneratedPath(workspace, file),
-    );
+    await attemptCleanup(failures, `Remove ${file}`, () => removeGeneratedPath(workspace, file));
   }
   const directories = [...recovery.artifactDirectories].sort(
     (left, right) => right.length - left.length,

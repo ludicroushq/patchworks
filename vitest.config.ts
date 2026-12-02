@@ -9,19 +9,12 @@ export default defineConfig({
   test: {
     clearMocks: true,
     environment: "node",
-    include: [
-      "action/**/*.{test,spec}.mjs",
-      "packages/*/test/**/*.{test,spec}.ts",
-    ],
+    include: ["action/**/*.{test,spec}.{mjs,ts}", "packages/*/test/**/*.{test,spec}.ts"],
     mockReset: true,
     restoreMocks: true,
     coverage: {
-      exclude: [
-        "**/*.d.ts",
-        "packages/*/src/commands/**",
-        "packages/*/src/index.ts",
-      ],
-      include: ["action/runtime.mjs", "packages/*/src/**/*.ts"],
+      exclude: ["**/*.d.ts", "packages/*/src/index.ts"],
+      include: ["action/{runtime,publisher}.mjs", "packages/*/src/**/*.ts"],
       provider: "v8",
       reporter: ["text", "json-summary", "lcov"],
       reportsDirectory: "./coverage",

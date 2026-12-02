@@ -3,37 +3,26 @@ import chalk from "chalk";
 import { createInterface } from "node:readline/promises";
 
 import { version } from "../../package.json";
-import {
-  createRepository,
-  inferRepositoryName,
-} from "../create/index.js";
-
-export {
-  buildPatchworksWorkflow,
-  createPatchworksCommitEnv,
-  createRepository,
-  inferRepositoryName,
-  validateRepository,
-} from "../create/index.js";
+import { createRepository } from "../create/index.js";
+import { inferRepositoryName } from "../create/repository-input.js";
 
 async function promptForDestination(defaultName: string): Promise<string | null> {
   const readline = createInterface({
     input: process.stdin,
     output: process.stdout,
   });
-  let interrupted = false;
+  const abortController = new AbortController();
   readline.once("SIGINT", () => {
-    interrupted = true;
-    readline.close();
+    abortController.abort();
   });
 
   try {
-    const answer = await readline.question(
-      `Enter destination folder (${defaultName}): `,
-    );
+    const answer = await readline.question(`Enter destination folder (${defaultName}): `, {
+      signal: abortController.signal,
+    });
     return answer.trim().length === 0 ? defaultName : answer;
   } catch (error) {
-    if (interrupted) {
+    if (abortController.signal.aborted) {
       return null;
     }
     throw error;
@@ -47,20 +36,15 @@ export const createCommand = command({
   desc: "Clone a template repository and initialize it for Patchworks",
   options: {
     repoUrl: positional()
-      .desc(
-        "URL of the repository to clone (e.g. https://github.com/user/repo)",
-      )
+      .desc("URL of the repository to clone (e.g. https://github.com/user/repo)")
       .required(),
     destination: positional().desc("Destination folder (optional)"),
-    branch: string().desc(
-      "Branch to clone (if not specified, uses default branch)",
-    ),
+    branch: string().desc("Branch to clone (if not specified, uses default branch)"),
   },
   handler: async (options) => {
     try {
       const defaultName = inferRepositoryName(options.repoUrl);
-      const destination =
-        options.destination ?? (await promptForDestination(defaultName));
+      const destination = options.destination ?? (await promptForDestination(defaultName));
       if (destination === null) {
         console.log(chalk.yellow("\nOperation cancelled by user"));
         return;
@@ -68,8 +52,12 @@ export const createCommand = command({
 
       const result = await createRepository({
         ...(options.branch === undefined ? {} : { branch: options.branch }),
+        cwd: process.cwd(),
         destination,
-        onProgress: (message) => console.log(chalk.blue(message)),
+        env: process.env,
+        onProgress: (message) => {
+          console.log(chalk.blue(message));
+        },
         repoUrl: options.repoUrl,
       });
 

@@ -7,16 +7,25 @@ export type CommandResult = {
   code: number;
 };
 
-export type RunOptions = {
+type RunOptions = {
   allowFailure?: boolean;
   input?: string;
   maxOutputBytes?: number;
 };
 
-export type GitRunner = (
-  args: readonly string[],
-  options?: RunOptions,
-) => Promise<CommandResult>;
+export type GitRunner = (args: readonly string[], options?: RunOptions) => Promise<CommandResult>;
+
+type GitProcessOptions = {
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  stdin: "ignore" | { input: string | undefined };
+  maxOutputBytes?: number;
+};
+
+type GitProcessResult = Omit<CommandResult, "code"> & {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+};
 
 const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024 * 1024;
 
@@ -32,80 +41,84 @@ export function formatGitCommand(args: readonly string[]): string {
   return ["git", ...args.map(displayArgument)].join(" ");
 }
 
-export function createGitRunner(workspace: string): GitRunner {
-  return async (args, options = {}) =>
-    new Promise<CommandResult>((resolve, reject) => {
-      const child = spawn("git", [...args], {
-        cwd: workspace,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: "0",
-          LC_ALL: "C",
-        },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+export function runGitProcess(
+  args: readonly string[],
+  { cwd, env, stdin, maxOutputBytes }: GitProcessOptions,
+): Promise<GitProcessResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, {
+      cwd,
+      env,
+      stdio: [stdin === "ignore" ? "ignore" : "pipe", "pipe", "pipe"],
+    });
 
-      const stdoutChunks: Buffer[] = [];
-      const stderrChunks: Buffer[] = [];
-      const maxOutputBytes =
-        options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-      let outputBytes = 0;
-      let outputLimitError: Error | undefined;
-      let inputError: Error | undefined;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let outputBytes = 0;
+    let outputLimitError: Error | undefined;
+    let inputError: Error | undefined;
 
-      const collect = (chunks: Buffer[], chunk: Buffer) => {
+    const collect = (chunks: Buffer[], chunk: Buffer) => {
+      if (maxOutputBytes !== undefined) {
+        if (outputLimitError) return;
         outputBytes += chunk.length;
-        if (outputBytes > maxOutputBytes && !outputLimitError) {
+        if (outputBytes > maxOutputBytes) {
           outputLimitError = new Error(
             `${formatGitCommand(args)} produced more than ${maxOutputBytes} bytes of output`,
           );
           child.kill("SIGTERM");
           return;
         }
-        chunks.push(chunk);
-      };
+      }
+      chunks.push(chunk);
+    };
 
-      child.stdout.on("data", (chunk: Buffer) => collect(stdoutChunks, chunk));
-      child.stderr.on("data", (chunk: Buffer) => collect(stderrChunks, chunk));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      collect(stdoutChunks, chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      collect(stderrChunks, chunk);
+    });
+    child.on("error", reject);
+    child.once("close", (code, signal) => {
+      // Git can fail before consuming stdin. Keep its diagnostic in that case.
+      const ioError = outputLimitError ?? (code === 0 ? inputError : undefined);
+      if (ioError) {
+        reject(ioError);
+        return;
+      }
+      resolve({
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        code,
+        signal,
+      });
+    });
+    if (stdin !== "ignore" && child.stdin) {
       child.stdin.on("error", (error: Error) => {
         inputError = error;
       });
-      child.on("error", reject);
-      child.on("close", (code, signal) => {
-        if (outputLimitError) {
-          reject(outputLimitError);
-          return;
-        }
-        // Git can fail before consuming stdin. Keep its diagnostic in that case.
-        if (inputError && code === 0) {
-          reject(inputError);
-          return;
-        }
+      child.stdin.end(stdin.input);
+    }
+  });
+}
 
-        const result: CommandResult = {
-          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-          stderr: Buffer.concat(stderrChunks).toString("utf8"),
-          code: code ?? 1,
-        };
-
-        if (result.code !== 0 && !options.allowFailure) {
-          const detail = result.stderr.trim() || result.stdout.trim();
-          const signalDetail = signal ? ` (signal ${signal})` : "";
-          reject(
-            new Error(
-              `${formatGitCommand(args)} failed with exit code ${result.code}${signalDetail}${detail ? `\n${detail}` : ""}`,
-            ),
-          );
-          return;
-        }
-
-        resolve(result);
-      });
-
-      if (options.input !== undefined) {
-        child.stdin.end(options.input);
-      } else {
-        child.stdin.end();
-      }
+export function createGitRunner(workspace: string): GitRunner {
+  return async (args, options = {}) => {
+    const { stdout, stderr, code, signal } = await runGitProcess(args, {
+      cwd: workspace,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+      stdin: { input: options.input },
+      maxOutputBytes: options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
     });
+    const exitCode = code ?? 1;
+    if (exitCode !== 0 && !options.allowFailure) {
+      const detail = stderr.trim() || stdout.trim();
+      const signalDetail = signal ? ` (signal ${signal})` : "";
+      throw new Error(
+        `${formatGitCommand(args)} failed with exit code ${exitCode}${signalDetail}${detail ? `\n${detail}` : ""}`,
+      );
+    }
+    return { stdout, stderr, code: exitCode };
+  };
 }

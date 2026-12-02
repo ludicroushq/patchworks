@@ -1,0 +1,17 @@
+{
+  "printWidth": 100,
+  "semi": true,
+  "singleQuote": false,
+  "ignorePatterns": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/.next/**",
+    "**/.source/**",
+    "**/coverage/**",
+    "bun.lock",
+    ".codex/environments/**",
+    "**/*.md",
+    "**/*.mdx",
+    "docs/next-env.d.ts"
+  ]
+}
