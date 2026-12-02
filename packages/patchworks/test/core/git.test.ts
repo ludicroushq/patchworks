@@ -53,6 +53,13 @@ describe("Git process runner", () => {
     ).rejects.toThrow("produced more than 2 bytes");
   });
 
+  it("preserves the Git diagnostic if the process exits before consuming stdin", async () => {
+    const runner = createGitRunner(repository);
+    await expect(
+      runner(["not-a-patchworks-git-command"], { input: "x".repeat(1024 * 1024) }),
+    ).rejects.toThrow("'not-a-patchworks-git-command' is not a git command");
+  });
+
   it("quotes display-only command arguments", () => {
     expect(formatGitCommand(["show", "file with spaces.txt"])).toBe(
       'git show "file with spaces.txt"',

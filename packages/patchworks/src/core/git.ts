@@ -51,6 +51,7 @@ export function createGitRunner(workspace: string): GitRunner {
         options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
       let outputBytes = 0;
       let outputLimitError: Error | undefined;
+      let inputError: Error | undefined;
 
       const collect = (chunks: Buffer[], chunk: Buffer) => {
         outputBytes += chunk.length;
@@ -66,10 +67,18 @@ export function createGitRunner(workspace: string): GitRunner {
 
       child.stdout.on("data", (chunk: Buffer) => collect(stdoutChunks, chunk));
       child.stderr.on("data", (chunk: Buffer) => collect(stderrChunks, chunk));
+      child.stdin.on("error", (error: Error) => {
+        inputError = error;
+      });
       child.on("error", reject);
       child.on("close", (code, signal) => {
         if (outputLimitError) {
           reject(outputLimitError);
+          return;
+        }
+        // Git can fail before consuming stdin. Keep its diagnostic in that case.
+        if (inputError && code === 0) {
+          reject(inputError);
           return;
         }
 

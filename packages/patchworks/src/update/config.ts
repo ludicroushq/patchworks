@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, open, rename, stat, unlink } from "node:fs/promises";
+import { lstat, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import process from "node:process";
@@ -103,7 +103,7 @@ export function parsePatchworksConfig(raw: string): PatchworksConfig {
 
 export async function readPatchworksConfig(
   workspace: string,
-): Promise<{ config: PatchworksConfig; path: string; mode: number }> {
+): Promise<{ config: PatchworksConfig; path: string; mode: number; contents: Buffer }> {
   const configPath = path.join(workspace, ".patchworks.json");
   let fileStat;
   try {
@@ -134,11 +134,12 @@ export async function readPatchworksConfig(
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
   );
   try {
-    const raw = await handle.readFile({ encoding: "utf8" });
+    const contents = await handle.readFile();
     return {
-      config: parsePatchworksConfig(raw),
+      config: parsePatchworksConfig(contents.toString("utf8")),
       path: configPath,
       mode: fileStat.mode & 0o777,
+      contents,
     };
   } finally {
     await handle.close();
@@ -150,6 +151,14 @@ export async function writePatchworksConfig(
   config: PatchworksConfig,
   mode: number,
 ): Promise<void> {
+  await replacePatchworksConfig(configPath, `${JSON.stringify(config, null, 2)}\n`, mode);
+}
+
+export async function replacePatchworksConfig(
+  configPath: string,
+  contents: string | Buffer,
+  mode: number,
+): Promise<void> {
   const directory = path.dirname(configPath);
   const temporaryPath = path.join(
     directory,
@@ -158,21 +167,21 @@ export async function writePatchworksConfig(
   const handle = await open(temporaryPath, "wx", mode);
 
   try {
-    await handle.writeFile(`${JSON.stringify(config, null, 2)}\n`, "utf8");
-    await handle.sync();
+    try {
+      await handle.writeFile(contents);
+      await handle.chmod(mode);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+
+    const current = await lstat(configPath);
+    if (current.isSymbolicLink() || !current.isFile()) {
+      throw new Error("Refusing to replace an unsafe .patchworks.json path");
+    }
+    await rename(temporaryPath, configPath);
   } catch (error) {
-    await handle.close();
     await unlink(temporaryPath).catch(() => undefined);
     throw error;
   }
-  await handle.close();
-
-  const current = await lstat(configPath);
-  if (current.isSymbolicLink() || !current.isFile()) {
-    await unlink(temporaryPath).catch(() => undefined);
-    throw new Error("Refusing to replace an unsafe .patchworks.json path");
-  }
-
-  await rename(temporaryPath, configPath);
-  await stat(configPath);
 }

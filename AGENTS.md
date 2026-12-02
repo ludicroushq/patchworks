@@ -2,7 +2,7 @@
 
 ## Repository layout
 
-- Patchworks is a Bun workspace orchestrated with Turborepo. The root package is
+- Patchworks uses Bun workspaces. The root package is
   private and contains repository-wide tooling.
 - `packages/patchworks` is the public Node.js CLI package. Its entrypoint is
   `packages/patchworks/src/index.ts` and its Brocli commands live in
@@ -18,13 +18,13 @@
 
 ## Tooling
 
-- Use Bun 1.3.8 or newer for repository development. `.mise.toml` pins the
+- Use Bun 1.4.4 or newer for repository development. `.mise.toml` pins the
   expected Bun and Node versions.
-- `bun run build` builds all workspaces with Turbo; the CLI uses tsdown.
+- `bun run build` builds the CLI with tsdown, then the docs with Next.js.
 - `bun run lint` runs Oxlint, and `bun run typecheck` checks the workspaces and
   tests.
-- `bun run test` runs package tests. `bun run test:coverage` runs the complete
-  Vitest suite, including the GitHub Action runtime tests.
+- `bun run test` runs the CLI and GitHub Action tests. `bun run test:coverage`
+  runs the same suite with coverage thresholds.
 - `bun run check` runs lint, typecheck, builds, coverage, and packed-artifact
   verification. Run it before handing off a change.
 - Releases use Changesets. `bun run release` builds, verifies, and publishes the

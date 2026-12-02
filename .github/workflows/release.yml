@@ -13,9 +13,6 @@ permissions:
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
-env:
-  TURBO_TELEMETRY_DISABLED: "1"
-
 jobs:
   release:
     if: github.ref == 'refs/heads/main'

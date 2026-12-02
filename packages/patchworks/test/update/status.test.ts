@@ -5,7 +5,6 @@ import {
   isWorkingTreeDirty,
   listChangedFiles,
   listStagedFiles,
-  rollbackWorkingTree,
 } from "../../src/update/status.js";
 
 function result(stdout = "") {
@@ -37,12 +36,5 @@ describe("working-tree status helpers", () => {
   it("lists staged paths in stable order", async () => {
     const runner = vi.fn<GitRunner>().mockResolvedValue(result("z\0a\0"));
     await expect(listStagedFiles(runner)).resolves.toEqual(["a", "z"]);
-  });
-
-  it("restores the tracked tree and removes generated untracked files", async () => {
-    const runner = vi.fn<GitRunner>().mockResolvedValue(result());
-    await rollbackWorkingTree(runner);
-    expect(runner).toHaveBeenNthCalledWith(1, ["reset", "--hard", "HEAD"]);
-    expect(runner).toHaveBeenNthCalledWith(2, ["clean", "-fd"]);
   });
 });

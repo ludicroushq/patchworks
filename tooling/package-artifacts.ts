@@ -44,10 +44,11 @@ async function readJson<T>(filePath: string): Promise<T> {
 async function run(
   command: string[],
   cwd: string,
+  env = process.env,
 ): Promise<{ stderr: string; stdout: string }> {
   const child = Bun.spawn(command, {
     cwd,
-    env: process.env,
+    env,
     stderr: "pipe",
     stdout: "pipe",
   });
@@ -158,6 +159,54 @@ async function packPackage(
   packageInfo.tarball = tarball;
 }
 
+async function verifyCreateAndUpdate(executable: string, directory: string) {
+  const template = join(directory, "template");
+  const project = join(directory, "project");
+  const report = join(directory, "update.json");
+  const sample = join(template, "sample.txt");
+  await mkdir(template);
+
+  const git = async (cwd: string, ...args: string[]) =>
+    (await run(["git", ...args], cwd)).stdout.trim();
+  await git(template, "init", "--initial-branch=main");
+  await git(template, "config", "user.name", "Patchworks Smoke Test");
+  await git(template, "config", "user.email", "smoke@patchworks.invalid");
+  await git(template, "config", "commit.gpgsign", "false");
+  await git(template, "config", "core.hooksPath", "/dev/null");
+  await writeFile(sample, "version one\n");
+  await git(template, "add", "sample.txt");
+  await git(template, "commit", "-m", "Initial template");
+  const templateTree = await git(template, "rev-parse", "HEAD^{tree}");
+
+  // The fixture supplies commit identity even when the developer has no global Git config.
+  await run([executable, "create", template, project], template);
+  invariant(
+    (await git(project, "rev-parse", "HEAD^1^{tree}")) === templateTree,
+    "Packed CLI create did not preserve the template tree",
+  );
+
+  await writeFile(sample, "version two\n");
+  await git(template, "commit", "-am", "Update the template");
+  const nextCommit = await git(template, "rev-parse", "HEAD");
+  await run([executable, "update", "--report", report], project, {
+    ...process.env,
+    GITHUB_WORKSPACE: project,
+  });
+  const result = await readJson<{ status: string; nextCommit: string }>(report);
+  invariant(
+    result.status === "updated" && result.nextCommit === nextCommit,
+    "Packed CLI update did not advance tracking",
+  );
+  invariant(
+    (await readFile(join(project, "sample.txt"), "utf8")) === "version two\n",
+    "Packed CLI update did not apply the template diff",
+  );
+  invariant(
+    (await git(project, "diff", "--cached", "--name-only")) === "",
+    "Packed CLI update unexpectedly staged files",
+  );
+}
+
 async function verifyConsumer(
   manager: "bun" | "npm",
   directory: string,
@@ -202,6 +251,7 @@ async function verifyConsumer(
     ["node", "--input-type=module", "--eval", "import('patchworks')"],
     directory,
   );
+  await verifyCreateAndUpdate(executable, directory);
 }
 
 async function main() {

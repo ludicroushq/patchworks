@@ -12,10 +12,14 @@
   },
   "ignorePatterns": [
     "**/.next/**",
-    "**/.turbo/**",
     "**/.source/**",
     "**/dist/**",
     "coverage/**",
     "node_modules/**"
-  ]
+  ],
+  "options": {
+    "denyWarnings": true,
+    "reportUnusedDisableDirectives": "error",
+    "typeAware": true
+  }
 }

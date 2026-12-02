@@ -143,6 +143,17 @@ runs:
         PATCHWORKS_WORKFLOW_FILES_JSON: ${{ steps.patchworks.outputs.workflow_files_json }}
       run: node "$GITHUB_ACTION_PATH/action/entrypoint.mjs" guard-workflows
 
+    - name: Recheck Patchworks pull request and branch before publishing
+      if: steps.preflight.outputs.skip != 'true' && steps.patchworks.outputs.has_changes == 'true'
+      shell: bash
+      env:
+        PATCHWORKS_API_URL: ${{ github.api_url }}
+        PATCHWORKS_BRANCH: ${{ inputs.branch }}
+        PATCHWORKS_EXPECTED_BRANCH: ${{ steps.preflight.outputs.branch_snapshot }}
+        PATCHWORKS_REPOSITORY: ${{ github.repository }}
+        PATCHWORKS_TOKEN: ${{ inputs.token || env.GITHUB_TOKEN || github.token }}
+      run: node "$GITHUB_ACTION_PATH/action/entrypoint.mjs" guard-publish
+
     - name: Create Patchworks pull request
       if: steps.preflight.outputs.skip != 'true' && steps.patchworks.outputs.has_changes == 'true'
       id: pull_request

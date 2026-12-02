@@ -56,8 +56,3 @@ export async function listStagedFiles(gitRunner: GitRunner): Promise<string[]> {
     left.localeCompare(right),
   );
 }
-
-export async function rollbackWorkingTree(gitRunner: GitRunner): Promise<void> {
-  await gitRunner(["reset", "--hard", "HEAD"]);
-  await gitRunner(["clean", "-fd"]);
-}

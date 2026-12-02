@@ -13,6 +13,7 @@ import {
   appendSummary,
   collectReport,
   createDelimiter,
+  guardPublish,
   guardWorkflowChanges,
   parseWorkflowFiles,
   preflight,
@@ -24,12 +25,8 @@ import {
   writeWarning,
 } from "./runtime.mjs";
 
-function response(status, body) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    text: async () => JSON.stringify(body),
-  };
+function response(status, body, headers) {
+  return new Response(JSON.stringify(body), { status, headers });
 }
 
 function outputFile() {
@@ -280,7 +277,11 @@ describe("preflight", () => {
 
     expect(result).toMatchObject({
       blocked: false,
-      outputs: { permission_check: "custom-token", status: "ready" },
+      outputs: {
+        branch_snapshot: currentSha,
+        permission_check: "custom-token",
+        status: "ready",
+      },
     });
     const closedPullsUrl = fetchImpl.mock.calls[2][0];
     expect(closedPullsUrl.searchParams.get("state")).toBe("closed");
@@ -288,6 +289,77 @@ describe("preflight", () => {
       "owner:patchworks/update",
     );
     expect(closedPullsUrl.searchParams.get("per_page")).toBe("100");
+  });
+
+  it.each([
+    ["full page", 100, undefined],
+    ["next link", 1, { Link: '<https://api.github.test/repos/owner/repo/pulls?page=2>; rel="next"' }],
+  ])("checks later pages after a %s before certifying a stale branch", async (_label, size, headers) => {
+    const branchHead = "a".repeat(40);
+    const newerHead = "b".repeat(40);
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(200, { object: { sha: branchHead } }))
+      .mockResolvedValueOnce(response(200, [
+        { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
+        ...Array.from({ length: size - 1 }, () => ({ merged_at: null })),
+      ], headers))
+      .mockResolvedValueOnce(response(200, [
+        { head: { sha: newerHead }, merged_at: "2026-01-01T00:00:00Z" },
+      ]));
+
+    const result = await preflight({ ...base, customToken: true, fetchImpl });
+
+    expect(result.blocked).toBe(true);
+    expect(result.message).toContain(newerHead);
+    expect(fetchImpl.mock.calls.slice(2).map(([url]) => url.searchParams.get("page")))
+      .toEqual(["1", "2"]);
+  });
+
+  it("fails closed at the history limit even if the branch matches a merge found so far", async () => {
+    const branchHead = "a".repeat(40);
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(200, { object: { sha: branchHead } }))
+      .mockImplementation(async () => response(200, [
+        { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
+        ...Array.from({ length: 99 }, () => ({ merged_at: null })),
+      ]));
+
+    const result = await preflight({ ...base, customToken: true, fetchImpl });
+
+    expect(result.blocked).toBe(true);
+    expect(result.message).toContain("10-page safety limit");
+    expect(fetchImpl).toHaveBeenCalledTimes(12);
+  });
+
+  it.each([
+    [
+      "a malformed merge",
+      { head: { sha: "invalid" }, merged_at: "2026-01-01T00:00:00Z" },
+      "invalid pull-request history",
+    ],
+    [
+      "two different heads at the same merge time",
+      { head: { sha: "b".repeat(40) }, merged_at: "2025-01-01T00:00:00Z" },
+      "latest merge time",
+    ],
+  ])("fails closed when history contains %s", async (_label, extraPull, message) => {
+    const branchHead = "a".repeat(40);
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(200, { object: { sha: branchHead } }))
+      .mockResolvedValueOnce(response(200, [
+        { head: { sha: branchHead }, merged_at: "2025-01-01T00:00:00Z" },
+        extraPull,
+      ]));
+
+    const result = await preflight({ ...base, customToken: true, fetchImpl });
+
+    expect(result.blocked).toBe(true);
+    expect(result.message).toContain(message);
   });
 
   it("blocks an orphan branch whose head differs from the newest merged pull request", async () => {
@@ -446,6 +518,151 @@ describe("preflight", () => {
     });
     expect(result.blocked).toBe(true);
     expect(result.message).toContain("Unexpected token");
+  });
+});
+
+describe("mocked update lifecycle", () => {
+  const updateSha = "a".repeat(40);
+  const humanSha = "b".repeat(40);
+  const pullUrl = "https://github.test/owner/repo/pull/7";
+
+  function scenario() {
+    const remote = { branch: null, openPulls: [], closedPulls: [] };
+    const fetchImpl = vi.fn(async (url) => {
+      if (url.pathname.endsWith("/pulls")) {
+        return response(200, url.searchParams.get("state") === "open"
+          ? remote.openPulls
+          : remote.closedPulls);
+      }
+      if (url.pathname.endsWith("/git/ref/heads/patchworks/update")) {
+        return remote.branch
+          ? response(200, { object: { sha: remote.branch } })
+          : response(404, { message: "Not Found" });
+      }
+      throw new Error(`Unexpected API path: ${url.pathname}`);
+    });
+    const checkout = vi.fn();
+    const publish = vi.fn((interrupt) => {
+      remote.branch = updateSha;
+      if (interrupt) throw new Error("Interrupted after push");
+      remote.openPulls.push({ html_url: pullUrl });
+    });
+
+    async function run({
+      customToken = true,
+      workflowFiles = [],
+      afterCheckout = () => {},
+      interrupt = false,
+    } = {}) {
+      const context = {
+        apiUrl: "https://api.github.test",
+        branch: "patchworks/update",
+        repository: "owner/repo",
+        token: "secret",
+        fetchImpl,
+        customToken,
+      };
+      const first = await preflight(context);
+      if (first.blocked || first.outputs.skip === "true") return first;
+      checkout();
+      afterCheckout();
+      const permissions = guardWorkflowChanges({ customToken, workflowFiles });
+      if (permissions.blocked) throw new Error(permissions.message);
+      await guardPublish({ ...context, expectedBranch: first.outputs.branch_snapshot });
+      publish(interrupt);
+      return first;
+    }
+
+    return { checkout, fetchImpl, publish, remote, run };
+  }
+
+  it("preserves a branch left by a push interrupted before PR creation on rerun", async () => {
+    const { checkout, publish, remote, run } = scenario();
+    await expect(run({ interrupt: true })).rejects.toThrow("Interrupted after push");
+
+    const rerun = await run();
+
+    expect(rerun.blocked).toBe(true);
+    expect(rerun.message).toContain("No merged pull request");
+    expect(checkout).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(remote.branch).toBe(updateSha);
+    expect(remote.openPulls).toEqual([]);
+  });
+
+  it("skips checkout and returns the existing PR on a successful rerun", async () => {
+    const { checkout, fetchImpl, publish, run } = scenario();
+    await run();
+    fetchImpl.mockClear();
+
+    const rerun = await run();
+
+    expect(rerun.outputs).toMatchObject({ skip: "true", pull_request_url: pullUrl });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(checkout).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["created", null, humanSha],
+    ["advanced", updateSha, humanSha],
+    ["deleted", updateSha, null],
+  ])("blocks when a branch was %s after checkout", async (_change, initial, current) => {
+    const { publish, remote, run } = scenario();
+    remote.branch = initial;
+    remote.closedPulls = [{ head: { sha: updateSha }, merged_at: "2026-01-01T00:00:00Z" }];
+
+    await expect(run({ afterCheckout: () => { remote.branch = current; } }))
+      .rejects.toThrow("changed after preflight");
+    expect(publish).not.toHaveBeenCalled();
+    expect(remote.branch).toBe(current);
+  });
+
+  it("blocks when a PR opened after checkout with the same branch SHA", async () => {
+    const { publish, remote, run } = scenario();
+    remote.branch = updateSha;
+    remote.closedPulls = [{ head: { sha: updateSha }, merged_at: "2026-01-01T00:00:00Z" }];
+
+    await expect(run({ afterCheckout: () => { remote.openPulls.push({ html_url: pullUrl }); } }))
+      .rejects.toThrow("open Patchworks pull request appeared after preflight");
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("blocks workflow changes with the default token before reaching the publish guard", async () => {
+    const { fetchImpl, publish, run } = scenario();
+    const workflowFiles = [".github/workflows/ci.yml"];
+    await expect(run({ customToken: false, workflowFiles }))
+      .rejects.toThrow("which GITHUB_TOKEN cannot push");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(publish).not.toHaveBeenCalled();
+
+    await run({ customToken: true, workflowFiles });
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("publish guard", () => {
+  const options = {
+    apiUrl: "https://api.github.test",
+    branch: "patchworks/update",
+    expectedBranch: "absent",
+    repository: "owner/repo",
+    token: "secret",
+  };
+
+  it("requires an explicit preflight branch snapshot before looking up remote state", async () => {
+    const fetchImpl = vi.fn();
+    await expect(guardPublish({ ...options, expectedBranch: "", fetchImpl }))
+      .rejects.toThrow("valid preflight branch snapshot");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the fresh branch lookup fails", async () => {
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(503, { message: "Unavailable" }));
+    await expect(guardPublish({ ...options, fetchImpl }))
+      .rejects.toThrow("GitHub API request failed (503)");
   });
 });
 
@@ -788,6 +1005,29 @@ describe("action metadata", () => {
       "PATCHWORKS_SERVER_URL: ${{ github.server_url }}",
     );
     expect(action).not.toContain("inputs.token != '' ||");
+  });
+
+  it("checks for an existing PR before checkout and rechecks immediately before the pinned writer", () => {
+    const action = readFileSync(new URL("../action.yml", import.meta.url), "utf8");
+    const steps = action.split(/(?=^    - name:)/m);
+    const preflightIndex = steps.findIndex((step) => step.includes('entrypoint.mjs" preflight'));
+    const checkoutIndex = steps.findIndex((step) => step.includes("uses: actions/checkout@"));
+    const workflowsIndex = steps.findIndex((step) => step.includes('entrypoint.mjs" guard-workflows'));
+    const publishGuardIndex = steps.findIndex((step) => step.includes('entrypoint.mjs" guard-publish'));
+    const writerIndex = steps.findIndex((step) => step.includes("uses: peter-evans/create-pull-request@"));
+
+    expect(preflightIndex).toBeGreaterThan(0);
+    expect(checkoutIndex).toBeGreaterThan(preflightIndex);
+    expect(workflowsIndex).toBeGreaterThan(checkoutIndex);
+    expect(publishGuardIndex).toBeGreaterThan(workflowsIndex);
+    expect(writerIndex).toBe(publishGuardIndex + 1);
+    expect(steps[publishGuardIndex]).toContain(
+      "PATCHWORKS_EXPECTED_BRANCH: ${{ steps.preflight.outputs.branch_snapshot }}",
+    );
+    expect(steps[publishGuardIndex]).toContain(steps[writerIndex].match(/^      if: .*$/m)[0]);
+    expect(steps[writerIndex]).toContain(
+      "uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1",
+    );
   });
 });
 
