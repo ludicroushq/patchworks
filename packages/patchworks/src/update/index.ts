@@ -131,7 +131,6 @@ async function acquireRunLock(
       if (Date.now() - lockStat.mtimeMs <= LOCK_MAX_AGE_MS || attempt > 0) {
         throw new Error(
           `Another Patchworks update appears to be running (${lockPath}). If it is not, remove this lock file and retry.`,
-          { cause: error },
         );
       }
       await unlink(lockPath);

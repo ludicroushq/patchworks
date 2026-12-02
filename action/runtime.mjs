@@ -15,12 +15,6 @@ const MAX_CONFIG_BYTES = 1024 * 1024;
 const HISTORY_PAGE_SIZE = 100;
 const MAX_HISTORY_PAGES = 10;
 const API_TIMEOUT_MS = 10_000;
-const MAX_API_ATTEMPTS = 3;
-const API_RETRY_DELAY_MS = 250;
-const MAX_RETRY_AFTER_MS = 2_000;
-const ORPHAN_BRANCH_RECOVERY =
-  "Review the branch's commits. If they contain the intended update, open a pull request manually from that branch into the configured base branch. " +
-  "Otherwise, preserve any needed commits before renaming or deleting the branch and rerunning Patchworks.";
 
 /**
  * @typedef {object} PublishContext
@@ -60,7 +54,7 @@ function escapeAnnotation(value) {
 
 /** @param {string} file */
 function displayPath(file) {
-  return JSON.stringify(file).slice(1, -1).replaceAll("`", "\\`");
+  return JSON.stringify(String(file)).slice(1, -1).replaceAll("`", "\\`");
 }
 
 /** @param {string} repository */
@@ -219,70 +213,30 @@ function replaceRejectSection(body, rejectFiles, hadConflicts = false) {
   return `${body.trim()}${body.trim() ? "\n\n" : ""}${section}`;
 }
 
-/** @param {string} header */
-function retryAfterMs(header) {
-  if (/^\d+$/.test(header)) return Number(header) * 1_000;
-  const timestamp = Date.parse(header);
-  // Accept canonical HTTP dates without interpreting malformed numbers as dates.
-  if (!Number.isFinite(timestamp) || new Date(timestamp).toUTCString() !== header) return Infinity;
-  return Math.max(0, timestamp - Date.now());
-}
-
 /** @param {URL} url @param {string} token @param {typeof fetch} fetchImpl */
 async function requestJson(url, token, fetchImpl) {
-  for (let attempt = 1; ; attempt += 1) {
-    /** @type {Response | undefined} */
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: "GET",
-        headers: {
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${token}`,
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
-        cache: "no-store",
-        signal: AbortSignal.timeout(API_TIMEOUT_MS),
-      });
-      const body = await response.text();
-      if (!response.ok) {
-        const { status } = response;
-        throw Object.assign(
-          new Error(`GitHub API request failed (${status}): ${cleanApiErrorBody(body)}`),
-          { status },
-        );
-      }
-      return {
-        data: /** @type {unknown} */ (body ? JSON.parse(body) : null),
-        hasNextPage: /;\s*rel="next"/.test(response.headers.get("link") ?? ""),
-      };
-    } catch (error) {
-      if (attempt >= MAX_API_ATTEMPTS) throw error;
+  const response = await fetchImpl(url, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${token}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+    cache: "no-store",
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
+  });
+  const body = await response.text();
 
-      let delay = API_RETRY_DELAY_MS * attempt;
-      if (response && !response.ok) {
-        const { status } = response;
-        if (status !== 429 && (status < 500 || status > 599)) throw error;
-
-        const retryAfter = response.headers.get("retry-after");
-        // GitHub requires a longer cooldown without a retry hint or when the primary limit is exhausted.
-        if (status === 429 && (retryAfter === null || response.headers.get("x-ratelimit-remaining") === "0")) {
-          throw error;
-        }
-        if (retryAfter !== null) delay = retryAfterMs(retryAfter);
-        if (delay > MAX_RETRY_AFTER_MS) {
-          throw new Error(
-            `GitHub API request failed (${status}). Retry-After is invalid or exceeds the ${MAX_RETRY_AFTER_MS / 1_000}-second retry limit. Try again later.`,
-            { cause: error },
-          );
-        }
-      } else if (!(error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError"))) {
-        throw error;
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, delay));
-    }
+  if (!response.ok) {
+    const error = new Error(
+      `GitHub API request failed (${response.status}): ${cleanApiErrorBody(body)}`,
+    );
+    throw Object.assign(error, { status: response.status });
   }
+
+  return {
+    data: /** @type {unknown} */ (body ? JSON.parse(body) : null),
+    hasNextPage: /;\s*rel="next"/.test(response.headers.get("link") ?? ""),
+  };
 }
 
 /** @param {string} apiUrl @param {string} repository @param {string} branch */
@@ -463,7 +417,7 @@ export async function preflight({
       mergedHead = await latestMergedHead(pullsUrl, token, fetchImpl);
     } catch (error) {
       return blockedPreflight(
-        `Patchworks found update branch ${JSON.stringify(branch)} without an open pull request, but could not verify its merged pull-request history. It stopped before checkout to preserve the branch. ${ORPHAN_BRANCH_RECOVERY} ${error instanceof Error ? error.message : String(error)}`,
+        `Patchworks found update branch ${JSON.stringify(branch)} without an open pull request, but could not verify its merged pull-request history. It stopped before checkout to preserve the branch. ${error instanceof Error ? error.message : String(error)}`,
         customToken,
       );
     }
@@ -473,7 +427,7 @@ export async function preflight({
         ? ` The newest merged pull request ended at ${mergedHead}, while the branch is at ${branchSnapshot}.`
         : " No merged pull request for this branch was found.";
       return blockedPreflight(
-        `Update branch ${JSON.stringify(branch)} exists without an open pull request, and Patchworks cannot prove it is an untouched branch left by the newest merged pull request.${expected} It stopped before checkout to preserve the branch. ${ORPHAN_BRANCH_RECOVERY}`,
+        `Update branch ${JSON.stringify(branch)} exists without an open pull request, and Patchworks cannot prove it is an untouched branch left by the newest merged pull request.${expected} Inspect, rename, or delete the branch deliberately before retrying; Patchworks will not overwrite possible orphaned or human commits.`,
         customToken,
       );
     }
@@ -744,7 +698,6 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   } catch (error) {
     throw new Error(
       `Patchworks did not produce a valid report at ${reportPath}: ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
     );
   }
 

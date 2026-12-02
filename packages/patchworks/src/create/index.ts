@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -13,8 +15,6 @@ import {
 import path from "node:path";
 
 import { version } from "../../package.json";
-import { isErrnoException, pathState } from "../core/fs.js";
-import { runGitProcess } from "../core/git.js";
 
 const CONFIG_PATH = ".patchworks.json";
 const WORKFLOW_PATH = ".github/workflows/patchworks.yaml";
@@ -30,6 +30,8 @@ type GitOptions = {
   cwd: string;
   env?: NodeJS.ProcessEnv;
 };
+
+type PathState = Awaited<ReturnType<typeof lstat>> | null;
 
 type GitIdentity = {
   email: string;
@@ -66,6 +68,10 @@ class GitCommandError extends Error {
   }
 }
 
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
 function hasControlCharacters(value: string): boolean {
   return Array.from(value).some((character) => {
     const codePoint = character.codePointAt(0) ?? 0;
@@ -73,12 +79,44 @@ function hasControlCharacters(value: string): boolean {
   });
 }
 
-async function runGit(args: string[], options: GitOptions): Promise<string> {
-  const { stdout, stderr, code } = await runGitProcess(args, options);
-  if (code !== 0) {
-    throw new GitCommandError(args, code, stderr);
+async function pathState(filePath: string): Promise<PathState> {
+  try {
+    return await lstat(filePath);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
   }
-  return stdout.trimEnd();
+}
+
+async function runGit(args: string[], options: GitOptions): Promise<string> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn("git", args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0) {
+        resolve(stdout.trimEnd());
+        return;
+      }
+      reject(new GitCommandError(args, code, stderr));
+    });
+  });
 }
 
 function githubActionsIdentity(
@@ -418,7 +456,7 @@ async function ensureRealDirectory(directory: string): Promise<void> {
     }
     const racedState = await pathState(directory);
     if (!racedState || racedState.isSymbolicLink() || !racedState.isDirectory()) {
-      throw new Error(`Refusing to write through '${directory}'.`, { cause: error });
+      throw new Error(`Refusing to write through '${directory}'.`);
     }
   }
 }
@@ -741,7 +779,7 @@ export async function createRepository(
         cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
       throw new Error(
         `${original}\n\nPatchworks also failed to remove the temporary repository:\n${cleanup}`,
-        { cause: cleanupError },
+        { cause: error },
       );
     }
     throw error;

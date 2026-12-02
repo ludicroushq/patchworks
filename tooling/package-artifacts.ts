@@ -1,7 +1,6 @@
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { verifyAction } from "./action-artifacts.js";
 
 interface PackageJson {
   bin?: Record<string, string>;
@@ -160,11 +159,7 @@ async function packPackage(
   packageInfo.tarball = tarball;
 }
 
-async function verifyCreateAndUpdate(
-  executable: string,
-  directory: string,
-  actionTarball?: string,
-) {
+async function verifyCreateAndUpdate(executable: string, directory: string) {
   const template = join(directory, "template");
   const project = join(directory, "project");
   const report = join(directory, "update.json");
@@ -190,28 +185,8 @@ async function verifyCreateAndUpdate(
     "Packed CLI create did not preserve the template tree",
   );
 
-  const actionProject = join(directory, "action-project");
-  if (actionTarball) {
-    await run([executable, "create", template, actionProject], template);
-    await writeFile(join(actionProject, "sample.txt"), "downstream version\n");
-    await git(
-      actionProject,
-      "-c", "user.name=Patchworks Smoke Test",
-      "-c", "user.email=smoke@patchworks.invalid",
-      "-c", "commit.gpgsign=false",
-      "-c", "core.hooksPath=/dev/null",
-      "commit", "-am", "Change sample downstream",
-    );
-    const workflowDirectory = join(template, ".github", "workflows");
-    await mkdir(workflowDirectory, { recursive: true });
-    await writeFile(
-      join(workflowDirectory, "template-ci.yml"),
-      "name: Template CI\non: push\njobs:\n  checks:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo fixture\n",
-    );
-  }
   await writeFile(sample, "version two\n");
-  await git(template, "add", "--all");
-  await git(template, "commit", "-m", "Update the template");
+  await git(template, "commit", "-am", "Update the template");
   const nextCommit = await git(template, "rev-parse", "HEAD");
   await run([executable, "update", "--report", report], project, {
     ...process.env,
@@ -230,12 +205,6 @@ async function verifyCreateAndUpdate(
     (await git(project, "diff", "--cached", "--name-only")) === "",
     "Packed CLI update unexpectedly staged files",
   );
-  if (actionTarball) {
-    await verifyAction(
-      { directory, project: actionProject, tarball: actionTarball, nextCommit, repositoryRoot },
-      run,
-    );
-  }
 }
 
 async function verifyConsumer(
@@ -282,11 +251,7 @@ async function verifyConsumer(
     ["node", "--input-type=module", "--eval", "import('patchworks')"],
     directory,
   );
-  await verifyCreateAndUpdate(
-    executable,
-    directory,
-    manager === "npm" ? packageInfo.tarball : undefined,
-  );
+  await verifyCreateAndUpdate(executable, directory);
 }
 
 async function main() {

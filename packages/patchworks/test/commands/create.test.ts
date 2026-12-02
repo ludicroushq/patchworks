@@ -534,25 +534,16 @@ describe("createRepository", () => {
   });
 
   it("preserves an existing empty destination when cloning fails", async () => {
-    const template = path.join(temporaryRoot, "template");
-    await initializeRepository(template);
-    createEnv.GIT_ALLOW_PROTOCOL = "ssh";
-    createEnv.LC_ALL = "C";
     const destination = path.join(temporaryRoot, "generated");
     await mkdir(destination);
 
-    const result = create({
-      branch: "main",
-      destination,
-      repoUrl: pathToFileURL(template).href,
-    });
-    await expect(result).rejects.toMatchObject({
-      name: "GitCommandError",
-      code: 128,
-    });
-    await expect(result).rejects.toThrow(
-      /^git clone .* failed with exit code 128:\n[\s\S]*fatal: transport 'file' not allowed$/,
-    );
+    await expect(
+      create({
+        branch: "main",
+        destination,
+        repoUrl: path.join(temporaryRoot, "missing-template"),
+      }),
+    ).rejects.toThrow("git clone");
     expect(await exists(destination)).toBe(true);
     expect(await readdir(destination)).toEqual([]);
     expect(

@@ -6,7 +6,6 @@ import {
   rename,
 } from "node:fs/promises";
 import path from "node:path";
-import { pathState } from "../core/fs.js";
 import type { GitRunner } from "../core/git.js";
 
 export type PreparedPatchPath = {
@@ -29,6 +28,17 @@ export type PatchApplicationResult = {
   stagedPaths: string[];
   diagnostic?: string;
 };
+
+export async function pathState(filePath: string) {
+  try {
+    return await lstat(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
 
 export function resolveSafePath(workspace: string, relativePath: string): string {
   if (!relativePath || path.isAbsolute(relativePath)) {
@@ -169,14 +179,14 @@ async function unstageForReview(
       "--quiet",
       "HEAD",
       "--",
-      ...ordinaryPaths.slice(index, index + 200).map(({ path: relativePath }) => relativePath),
+      ...ordinaryPaths.slice(index, index + 200).map(({ path }) => path),
     ]);
   }
   await markNewFilesForReview(
     workspace,
     ordinaryPaths
       .filter(({ wasTracked }) => !wasTracked)
-      .map(({ path: relativePath }) => relativePath),
+      .map(({ path }) => path),
     gitRunner,
   );
 }
@@ -275,7 +285,7 @@ export async function applyPatch(
       rejectArtifacts: [],
       stagedPaths: preparedPaths
         .filter(({ isGitlink }) => isGitlink)
-        .map(({ path: relativePath }) => relativePath),
+        .map(({ path }) => path),
     };
   }
 
@@ -301,7 +311,7 @@ export async function applyPatch(
   if (result.code === 0 && !hasGitlink) {
     await markNewFilesForReview(
       workspace,
-      preparedPaths.filter(({ wasTracked }) => !wasTracked).map(({ path: relativePath }) => relativePath),
+      preparedPaths.filter(({ wasTracked }) => !wasTracked).map(({ path }) => path),
       gitRunner,
     );
     return {
@@ -324,7 +334,7 @@ export async function applyPatch(
     [
       ...preparedPaths
         .filter(({ wasTracked }) => !wasTracked)
-        .map(({ path: relativePath }) => relativePath),
+        .map(({ path }) => path),
       artifacts.fullPatch,
       ...artifacts.rejectArtifacts,
     ],

@@ -62,7 +62,6 @@ export function parsePatchworksConfig(raw: string): PatchworksConfig {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
       `Unable to parse .patchworks.json. Ensure it is valid JSON. ${detail}`,
-      { cause: error },
     );
   }
 
@@ -114,7 +113,6 @@ export async function readPatchworksConfig(
     if (code === "ENOENT") {
       throw new Error(
         `.patchworks.json not found at ${configPath}. Cannot continue.`,
-        { cause: error },
       );
     }
     throw error;

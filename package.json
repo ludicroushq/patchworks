@@ -28,7 +28,7 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
-    "typecheck": "bun run --filter patchworks --filter @patchworks/docs typecheck && tsc -p action && tsc -p tsconfig.json",
+    "typecheck": "bun run --filter patchworks --filter @patchworks/docs typecheck && tsc -p action && tsc -p tsconfig.test.json",
     "version": "changeset version && bun install",
     "test:package": "bun tooling/package-artifacts.ts"
   },

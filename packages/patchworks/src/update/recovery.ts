@@ -1,8 +1,8 @@
 import { rmdir, unlink } from "node:fs/promises";
-import { pathState } from "../core/fs.js";
 import type { GitRunner } from "../core/git.js";
 import {
   assertSafeAncestors,
+  pathState,
   resolveSafePath,
   type PatchRecovery,
   type PreparedPatchPath,
