@@ -52,4 +52,4 @@ jobs:
         run: |
           node --version
           node -e "if (Number(process.versions.node.split('.')[0]) !== 18) throw new Error('Expected Node.js 18')"
-          bun run test:package
+          bun run verify:package --cli-only

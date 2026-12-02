@@ -13,9 +13,7 @@ describe("parseGithubSlug", () => {
 
   it("handles ssh urls", () => {
     expect(parseGithubSlug("git@github.com:org/repo.git")).toEqual("org/repo");
-    expect(parseGithubSlug("ssh://git@github.com/org/repo.git")).toEqual(
-      "org/repo",
-    );
+    expect(parseGithubSlug("ssh://git@github.com/org/repo.git")).toEqual("org/repo");
   });
 
   it("returns null for unsupported hosts", () => {

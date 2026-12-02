@@ -19,9 +19,9 @@ const updateResult = {
 };
 
 vi.mock("../../src/update/index.js", () => ({
-  runPatchworksUpdate: vi.fn<
-    (options?: { rebase?: boolean }) => Promise<typeof updateResult>
-  >(async () => updateResult),
+  runPatchworksUpdate: vi.fn<(options?: { rebase?: boolean }) => Promise<typeof updateResult>>(
+    async () => updateResult,
+  ),
 }));
 
 import { updateCommand } from "../../src/commands/update.js";

@@ -3,5 +3,4 @@ bun = "1.4.4"
 node = "24.22.2"
 
 [env]
-_.file = [".env", ".env.local"]
 _.path = ["node_modules/.bin"]

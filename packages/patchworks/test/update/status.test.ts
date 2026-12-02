@@ -26,11 +26,7 @@ describe("working-tree status helpers", () => {
       .fn<GitRunner>()
       .mockResolvedValueOnce(result("b.txt\0a.txt\0"))
       .mockResolvedValueOnce(result("a.txt\0new.txt\0"));
-    await expect(listChangedFiles(runner)).resolves.toEqual([
-      "a.txt",
-      "b.txt",
-      "new.txt",
-    ]);
+    await expect(listChangedFiles(runner)).resolves.toEqual(["a.txt", "b.txt", "new.txt"]);
   });
 
   it("lists staged paths in stable order", async () => {

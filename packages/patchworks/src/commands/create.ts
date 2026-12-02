@@ -3,10 +3,7 @@ import chalk from "chalk";
 import { createInterface } from "node:readline/promises";
 
 import { version } from "../../package.json";
-import {
-  createRepository,
-  inferRepositoryName,
-} from "../create/index.js";
+import { createRepository, inferRepositoryName } from "../create/index.js";
 
 export {
   buildPatchworksWorkflow,
@@ -28,9 +25,7 @@ async function promptForDestination(defaultName: string): Promise<string | null>
   });
 
   try {
-    const answer = await readline.question(
-      `Enter destination folder (${defaultName}): `,
-    );
+    const answer = await readline.question(`Enter destination folder (${defaultName}): `);
     return answer.trim().length === 0 ? defaultName : answer;
   } catch (error) {
     if (interrupted) {
@@ -47,20 +42,15 @@ export const createCommand = command({
   desc: "Clone a template repository and initialize it for Patchworks",
   options: {
     repoUrl: positional()
-      .desc(
-        "URL of the repository to clone (e.g. https://github.com/user/repo)",
-      )
+      .desc("URL of the repository to clone (e.g. https://github.com/user/repo)")
       .required(),
     destination: positional().desc("Destination folder (optional)"),
-    branch: string().desc(
-      "Branch to clone (if not specified, uses default branch)",
-    ),
+    branch: string().desc("Branch to clone (if not specified, uses default branch)"),
   },
   handler: async (options) => {
     try {
       const defaultName = inferRepositoryName(options.repoUrl);
-      const destination =
-        options.destination ?? (await promptForDestination(defaultName));
+      const destination = options.destination ?? (await promptForDestination(defaultName));
       if (destination === null) {
         console.log(chalk.yellow("\nOperation cancelled by user"));
         return;

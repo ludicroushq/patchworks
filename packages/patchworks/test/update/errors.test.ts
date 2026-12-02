@@ -1,13 +1,4 @@
-import {
-  access,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  symlink,
-  utimes,
-  writeFile,
-} from "node:fs/promises";
+import { access, mkdir, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createGitRunner, type GitRunner } from "../../src/core/git.js";
@@ -30,9 +21,7 @@ async function fixture(): Promise<TestRepository> {
 }
 
 afterEach(async () => {
-  await Promise.all(
-    [...roots].map((root) => rm(root, { recursive: true, force: true })),
-  );
+  await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
   roots.clear();
 });
 
@@ -44,14 +33,10 @@ describe("configuration validation", () => {
 
   it("requires a full object ID and repository", () => {
     expect(() =>
-      parsePatchworksConfig(
-        JSON.stringify({ template: { repository: "owner/repo" } }),
-      ),
+      parsePatchworksConfig(JSON.stringify({ template: { repository: "owner/repo" } })),
     ).toThrow("full 40- or 64-character Git object ID");
     expect(() =>
-      parsePatchworksConfig(
-        JSON.stringify({ commit: "a".repeat(40), template: {} }),
-      ),
+      parsePatchworksConfig(JSON.stringify({ commit: "a".repeat(40), template: {} })),
     ).toThrow("Missing template.repository");
   });
 
@@ -91,9 +76,9 @@ describe("configuration validation", () => {
     await git(repositories.project, "add", "-u");
     await git(repositories.project, "commit", "-m", "remove config");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow(".patchworks.json not found");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      ".patchworks.json not found",
+    );
   });
 
   it("does not follow a symlinked config outside the repository", async () => {
@@ -110,9 +95,9 @@ describe("configuration validation", () => {
     await symlink("../outside.json", path.join(repositories.project, ".patchworks.json"));
     await commitAll(repositories.project, "replace config with symlink");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("symbolic links are not allowed");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "symbolic links are not allowed",
+    );
   });
 });
 
@@ -121,9 +106,9 @@ describe("update preconditions", () => {
     const repositories = await fixture();
     await writeFile(path.join(repositories.project, "dirty.txt"), "dirty\n");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("dirty.txt");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "dirty.txt",
+    );
   });
 
   it("rejects invalid branch names before fetching", async () => {
@@ -136,9 +121,9 @@ describe("update preconditions", () => {
     );
     await commitAll(repositories.project, "invalid branch fixture");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("Invalid template branch");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "Invalid template branch",
+    );
   });
 
   it("returns a fully populated up-to-date result", async () => {
@@ -169,9 +154,9 @@ describe("update preconditions", () => {
       `${JSON.stringify({ token: "other", pid: 123, startedAt: new Date().toISOString() })}\n`,
     );
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("Another Patchworks update appears to be running");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "Another Patchworks update appears to be running",
+    );
   });
 
   it("recovers a stale lock and resolves the repository root from a subdirectory", async () => {
@@ -197,9 +182,9 @@ describe("update preconditions", () => {
     );
     await commitAll(repositories.project, "missing repository fixture");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("Unable to fetch template branch");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "Unable to fetch template branch",
+    );
     expect(await git(repositories.project, "remote")).toBe("");
     expect(await git(repositories.project, "status", "--porcelain")).toBe("");
   });
@@ -243,8 +228,12 @@ describe("history and transactional safety", () => {
     expect(await readFile(configPath)).toEqual(originalConfig);
     expect(await readFile(path.join(project, "hello.txt"), "utf8")).toBe("version one\n");
     await expect(access(path.join(project, "added", "new[1].txt"))).rejects.toThrow("ENOENT");
-    expect(await readFile(path.join(project, "added", "new1.txt"), "utf8")).toBe("new untracked work\n");
-    expect(await readFile(path.join(project, "added", "notes.local"), "utf8")).toBe("new ignored work\n");
+    expect(await readFile(path.join(project, "added", "new1.txt"), "utf8")).toBe(
+      "new untracked work\n",
+    );
+    expect(await readFile(path.join(project, "added", "notes.local"), "utf8")).toBe(
+      "new ignored work\n",
+    );
     expect(await git(project, "diff", "--cached", "--name-only")).toBe("staged.txt");
     await expect(access(path.join(project, ".git", "patchworks.lock"))).rejects.toThrow("ENOENT");
     expect(await git(project, "for-each-ref", "refs/patchworks")).toBe("");
@@ -256,7 +245,9 @@ describe("history and transactional safety", () => {
       nextCommit,
       status: "updated",
     });
-    expect(await readFile(path.join(project, "added", "notes.local"), "utf8")).toBe("new ignored work\n");
+    expect(await readFile(path.join(project, "added", "notes.local"), "utf8")).toBe(
+      "new ignored work\n",
+    );
   });
 
   it("preserves the update failure and releases the lock even when ref cleanup fails", async () => {
@@ -273,7 +264,9 @@ describe("history and transactional safety", () => {
 
     await expect(runPatchworksUpdate({ workspace: project, gitRunner })).rejects.toMatchObject({
       cause: failure,
-      message: expect.stringMatching(/injected template history failure[\s\S]*injected ref cleanup failure/),
+      message: expect.stringMatching(
+        /injected template history failure[\s\S]*injected ref cleanup failure/,
+      ),
     });
     await expect(runPatchworksUpdate({ workspace: project })).resolves.toMatchObject({
       status: "up-to-date",
@@ -341,22 +334,16 @@ describe("history and transactional safety", () => {
     const repositories = await fixture();
     await writeFile(path.join(repositories.project, ".gitignore"), ".env.local\n");
     await commitAll(repositories.project, "Ignore local environment");
-    await writeFile(
-      path.join(repositories.project, ".env.local"),
-      "SECRET=downstream\n",
-    );
-    await writeFile(
-      path.join(repositories.template, ".env.local"),
-      "TEMPLATE=value\n",
-    );
+    await writeFile(path.join(repositories.project, ".env.local"), "SECRET=downstream\n");
+    await writeFile(path.join(repositories.template, ".env.local"), "TEMPLATE=value\n");
     await commitAll(repositories.template, "add env local");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("already exists as an ignored or untracked file");
-    expect(
-      await readFile(path.join(repositories.project, ".env.local"), "utf8"),
-    ).toBe("SECRET=downstream\n");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "already exists as an ignored or untracked file",
+    );
+    expect(await readFile(path.join(repositories.project, ".env.local"), "utf8")).toBe(
+      "SECRET=downstream\n",
+    );
     expect(await git(repositories.project, "status", "--porcelain")).toBe("");
   });
 
@@ -372,16 +359,13 @@ describe("history and transactional safety", () => {
       repositories.firstCommit,
     );
     await git(repositories.template, "checkout", "--orphan", "rewritten");
-    await writeFile(
-      path.join(repositories.template, "hello.txt"),
-      "rewritten history\n",
-    );
+    await writeFile(path.join(repositories.template, "hello.txt"), "rewritten history\n");
     await commitAll(repositories.template, "rewritten root");
     await git(repositories.template, "branch", "-M", "main");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("not on the first-parent history");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "not on the first-parent history",
+    );
 
     const result = await runPatchworksUpdate({
       workspace: repositories.project,
@@ -389,59 +373,41 @@ describe("history and transactional safety", () => {
     });
     expect(result.rebased).toBe(true);
     expect(result.commitMessage).toContain("rebase");
-    expect(
-      await readFile(path.join(repositories.project, "hello.txt"), "utf8"),
-    ).toBe("rewritten history\n");
+    expect(await readFile(path.join(repositories.project, "hello.txt"), "utf8")).toBe(
+      "rewritten history\n",
+    );
   });
 
   it("rolls back every generated file if the reject directory is unsafe", async () => {
     const repositories = await fixture();
     const outside = path.join(repositories.root, "outside");
     await mkdir(outside);
-    await symlink(
-      "../outside",
-      path.join(repositories.project, ".patchworks-rejects"),
-    );
-    await writeFile(
-      path.join(repositories.project, "hello.txt"),
-      "downstream edit\n",
-    );
+    await symlink("../outside", path.join(repositories.project, ".patchworks-rejects"));
+    await writeFile(path.join(repositories.project, "hello.txt"), "downstream edit\n");
     await commitAll(repositories.project, "downstream conflict and unsafe link");
-    await writeFile(
-      path.join(repositories.template, "hello.txt"),
-      "upstream edit\n",
-    );
+    await writeFile(path.join(repositories.template, "hello.txt"), "upstream edit\n");
     await commitAll(repositories.template, "upstream conflict");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("symbolic links are not allowed");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "symbolic links are not allowed",
+    );
+    expect(await readFile(path.join(repositories.project, "hello.txt"), "utf8")).toBe(
+      "downstream edit\n",
+    );
     expect(
-      await readFile(path.join(repositories.project, "hello.txt"), "utf8"),
-    ).toBe("downstream edit\n");
-    expect(
-      JSON.parse(
-        await readFile(
-          path.join(repositories.project, ".patchworks.json"),
-          "utf8",
-        ),
-      ),
+      JSON.parse(await readFile(path.join(repositories.project, ".patchworks.json"), "utf8")),
     ).toMatchObject({ commit: repositories.firstCommit });
     expect(await git(repositories.project, "status", "--porcelain")).toBe("");
   });
 
   it("reports missing pruned commits without mutating the project", async () => {
     const repositories = await fixture();
-    await writePatchworksConfig(
-      repositories.project,
-      repositories.template,
-      "f".repeat(40),
-    );
+    await writePatchworksConfig(repositories.project, repositories.template, "f".repeat(40));
     await commitAll(repositories.project, "missing commit fixture");
 
-    await expect(
-      runPatchworksUpdate({ workspace: repositories.project }),
-    ).rejects.toThrow("is unavailable");
+    await expect(runPatchworksUpdate({ workspace: repositories.project })).rejects.toThrow(
+      "is unavailable",
+    );
     await expect(
       runPatchworksUpdate({ workspace: repositories.project, rebase: true }),
     ).rejects.toThrow("is unavailable");
@@ -454,10 +420,7 @@ describe("history and transactional safety", () => {
       path.join(repositories.template, ".patchworks.json"),
       '{"template":"parent-owned"}\n',
     );
-    const nextCommit = await commitAll(
-      repositories.template,
-      "change parent metadata only",
-    );
+    const nextCommit = await commitAll(repositories.template, "change parent metadata only");
 
     const result = await runPatchworksUpdate({ workspace: repositories.project });
     expect(result.nextCommit).toBe(nextCommit);

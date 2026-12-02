@@ -2,10 +2,7 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import {
-  createGitRunner,
-  formatGitCommand,
-} from "../../src/core/git.js";
+import { createGitRunner, formatGitCommand } from "../../src/core/git.js";
 import { commitAll, initializeGitRepository } from "../update/helpers.js";
 
 describe("Git process runner", () => {
@@ -64,8 +61,6 @@ describe("Git process runner", () => {
     expect(formatGitCommand(["show", "file with spaces.txt"])).toBe(
       'git show "file with spaces.txt"',
     );
-    expect(formatGitCommand(["status", "--short"])).toBe(
-      "git status --short",
-    );
+    expect(formatGitCommand(["status", "--short"])).toBe("git status --short");
   });
 });

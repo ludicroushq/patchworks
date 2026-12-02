@@ -47,9 +47,7 @@ function validateRepository(repository: string): void {
     }
 
     if (parsed.search || parsed.hash) {
-      throw new Error(
-        "template.repository must not contain a query string or fragment",
-      );
+      throw new Error("template.repository must not contain a query string or fragment");
     }
   }
 }
@@ -60,22 +58,17 @@ export function parsePatchworksConfig(raw: string): PatchworksConfig {
     value = JSON.parse(raw);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Unable to parse .patchworks.json. Ensure it is valid JSON. ${detail}`,
-    );
+    throw new Error(`Unable to parse .patchworks.json. Ensure it is valid JSON. ${detail}`, {
+      cause: error,
+    });
   }
 
   if (!isRecord(value)) {
     throw new Error(".patchworks.json must contain a JSON object");
   }
 
-  if (
-    typeof value.commit !== "string" ||
-    !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(value.commit)
-  ) {
-    throw new Error(
-      "commit must be a full 40- or 64-character Git object ID in .patchworks.json",
-    );
+  if (typeof value.commit !== "string" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(value.commit)) {
+    throw new Error("commit must be a full 40- or 64-character Git object ID in .patchworks.json");
   }
 
   if (!isRecord(value.template)) {
@@ -111,9 +104,9 @@ export async function readPatchworksConfig(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") {
-      throw new Error(
-        `.patchworks.json not found at ${configPath}. Cannot continue.`,
-      );
+      throw new Error(`.patchworks.json not found at ${configPath}. Cannot continue.`, {
+        cause: error,
+      });
     }
     throw error;
   }
@@ -124,15 +117,10 @@ export async function readPatchworksConfig(
     );
   }
   if (fileStat.size > MAX_CONFIG_BYTES) {
-    throw new Error(
-      `.patchworks.json exceeds the ${MAX_CONFIG_BYTES}-byte safety limit`,
-    );
+    throw new Error(`.patchworks.json exceeds the ${MAX_CONFIG_BYTES}-byte safety limit`);
   }
 
-  const handle = await open(
-    configPath,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
-  );
+  const handle = await open(configPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const contents = await handle.readFile();
     return {
@@ -160,10 +148,7 @@ export async function replacePatchworksConfig(
   mode: number,
 ): Promise<void> {
   const directory = path.dirname(configPath);
-  const temporaryPath = path.join(
-    directory,
-    `.patchworks.json.tmp-${process.pid}-${randomUUID()}`,
-  );
+  const temporaryPath = path.join(directory, `.patchworks.json.tmp-${process.pid}-${randomUUID()}`);
   const handle = await open(temporaryPath, "wx", mode);
 
   try {

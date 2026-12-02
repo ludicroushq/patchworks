@@ -1,32 +1,11 @@
 import { randomUUID } from "node:crypto";
-import {
-  mkdtemp,
-  open,
-  readFile,
-  realpath,
-  rm,
-  stat,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { mkdtemp, open, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
-import {
-  createGitRunner,
-  type CommandResult,
-  type GitRunner,
-} from "../core/git.js";
-import {
-  readPatchworksConfig,
-  replacePatchworksConfig,
-  writePatchworksConfig,
-} from "./config.js";
-import {
-  buildPullRequestBody,
-  toCommitUrl,
-  toCompareUrl,
-} from "./github.js";
+import { createGitRunner, type CommandResult, type GitRunner } from "../core/git.js";
+import { readPatchworksConfig, replacePatchworksConfig, writePatchworksConfig } from "./config.js";
+import { buildPullRequestBody, toCommitUrl, toCompareUrl } from "./github.js";
 import {
   applyPatch,
   preparePatchPaths,
@@ -44,30 +23,13 @@ import {
 
 export type { CommandResult, GitRunner } from "../core/git.js";
 export type { PatchworksConfig } from "./config.js";
-export {
-  buildPullRequestBody,
-  parseGithubSlug,
-  toCommitUrl,
-  toCompareUrl,
-} from "./github.js";
+export { buildPullRequestBody, parseGithubSlug, toCommitUrl, toCompareUrl } from "./github.js";
 
 const LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const PATCH_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
 
-let testingWorkspace: string | undefined;
-
-/** @deprecated Prefer the `workspace` option. This helper does not change cwd. */
-export function setWorkspaceForTesting(newWorkspace: string): void {
-  testingWorkspace = path.resolve(newWorkspace);
-}
-
 function initialWorkspace(explicitWorkspace?: string): string {
-  return path.resolve(
-    explicitWorkspace ??
-      testingWorkspace ??
-      process.env.GITHUB_WORKSPACE ??
-      process.cwd(),
-  );
+  return path.resolve(explicitWorkspace ?? process.env.GITHUB_WORKSPACE ?? process.cwd());
 }
 
 async function repositoryRoot(
@@ -83,9 +45,7 @@ async function repositoryRoot(
     allowFailure: true,
   });
   if (result.code !== 0 || !result.stdout.trim()) {
-    throw new Error(
-      `Patchworks must run inside a Git working tree (started from ${candidate})`,
-    );
+    throw new Error(`Patchworks must run inside a Git working tree (started from ${candidate})`);
   }
 
   const workspace = await realpath(result.stdout.trim());
@@ -131,6 +91,7 @@ async function acquireRunLock(
       if (Date.now() - lockStat.mtimeMs <= LOCK_MAX_AGE_MS || attempt > 0) {
         throw new Error(
           `Another Patchworks update appears to be running (${lockPath}). If it is not, remove this lock file and retry.`,
+          { cause: error },
         );
       }
       await unlink(lockPath);
@@ -140,10 +101,7 @@ async function acquireRunLock(
   throw new Error("Unable to acquire the Patchworks update lock");
 }
 
-async function validateBranch(
-  branch: string,
-  gitRunner: GitRunner,
-): Promise<void> {
+async function validateBranch(branch: string, gitRunner: GitRunner): Promise<void> {
   if (
     branch.includes("\0") ||
     branch.includes("\r") ||
@@ -183,12 +141,7 @@ async function commitMessage(
   gitRunner: GitRunner,
   commit: string,
 ): Promise<{ subject: string; body: string }> {
-  const result = await gitRunner([
-    "show",
-    "--no-patch",
-    "--format=%s%x00%b",
-    commit,
-  ]);
+  const result = await gitRunner(["show", "--no-patch", "--format=%s%x00%b", commit]);
   const separator = result.stdout.indexOf("\0");
   if (separator < 0) {
     return { subject: result.stdout.trim(), body: "" };
@@ -199,10 +152,7 @@ async function commitMessage(
   };
 }
 
-async function hasCommit(
-  gitRunner: GitRunner,
-  commit: string,
-): Promise<boolean> {
+async function hasCommit(gitRunner: GitRunner, commit: string): Promise<boolean> {
   const result = await gitRunner(["cat-file", "-e", `${commit}^{commit}`], {
     allowFailure: true,
   });
@@ -279,13 +229,7 @@ export async function applyPatchSafely(
     nextCommit,
     gitRunner,
   );
-  return applyPatch(
-    workspace,
-    patchFile,
-    nextCommit,
-    preparedPaths,
-    gitRunner,
-  );
+  return applyPatch(workspace, patchFile, nextCommit, preparedPaths, gitRunner);
 }
 
 function gitlinkPathsFromRawDiff(output: string): Set<string> {
@@ -341,9 +285,7 @@ async function planUpdate(
     );
   }
 
-  console.log(
-    `Template repository: ${templateRepo} (branch ${JSON.stringify(templateBranch)})`,
-  );
+  console.log(`Template repository: ${templateRepo} (branch ${JSON.stringify(templateBranch)})`);
   console.log(`Current template commit: ${currentCommit.slice(0, 12)}`);
   console.log("Fetching template history...");
 
@@ -368,12 +310,7 @@ async function planUpdate(
   if (!currentExists && allowRebase) {
     const currentRef = `refs/patchworks/current-${refSuffix}`;
     temporaryRefs.push(currentRef);
-    const currentFetch = await fetchRef(
-      gitRunner,
-      templateRepo,
-      currentCommit,
-      currentRef,
-    );
+    const currentFetch = await fetchRef(gitRunner, templateRepo, currentCommit, currentRef);
     currentExists = currentFetch.code === 0;
   }
   if (!currentExists) {
@@ -387,9 +324,7 @@ async function planUpdate(
     return { currentCommit };
   }
 
-  const history = (
-    await gitRunner(["rev-list", "--first-parent", templateRef])
-  ).stdout
+  const history = (await gitRunner(["rev-list", "--first-parent", templateRef])).stdout
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
@@ -435,15 +370,7 @@ async function planUpdate(
       nextCommit,
       ...pathspec,
     ]),
-    gitRunner([
-      "diff",
-      "--raw",
-      "--no-renames",
-      "-z",
-      currentCommit,
-      nextCommit,
-      ...pathspec,
-    ]),
+    gitRunner(["diff", "--raw", "--no-renames", "-z", currentCommit, nextCommit, ...pathspec]),
   ]);
 
   return {
@@ -471,24 +398,19 @@ async function describePreparedUpdate(
   const rejectFiles = [
     ...new Set([
       ...changedFiles.filter(
-        (file) =>
-          file.endsWith(".rej") || file.startsWith(".patchworks-rejects/"),
+        (file) => file.endsWith(".rej") || file.startsWith(".patchworks-rejects/"),
       ),
       ...patchResult.rejectArtifacts,
     ]),
   ].sort((left, right) => left.localeCompare(right));
   const hadConflicts = patchResult.hadConflicts || rejectFiles.length > 0;
-  const workflowChanges = changedFiles.some((file) =>
-    file.startsWith(".github/workflows/"),
-  );
+  const workflowChanges = changedFiles.some((file) => file.startsWith(".github/workflows/"));
   const shortCurrent = currentCommit.slice(0, 7);
   const shortNext = nextCommit.slice(0, 7);
   const commitSummary = rebased
     ? `Patchworks: rebase ${shortCurrent} -> ${shortNext}`
     : `Patchworks: sync ${shortCurrent} -> ${shortNext}`;
-  const prTitle = rebased
-    ? `Patchworks rebase: ${shortNext}`
-    : `Patchworks update: ${shortNext}`;
+  const prTitle = rebased ? `Patchworks rebase: ${shortNext}` : `Patchworks update: ${shortNext}`;
   const warnings = [
     patchResult.alreadyApplied
       ? "The template diff was already present; only the tracking commit changed."

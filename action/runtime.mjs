@@ -1,10 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-  appendFileSync,
-  lstatSync,
-  mkdtempSync,
-  readFileSync,
-} from "node:fs";
+import { appendFileSync, lstatSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -54,7 +49,7 @@ function escapeAnnotation(value) {
 
 /** @param {string} file */
 function displayPath(file) {
-  return JSON.stringify(String(file)).slice(1, -1).replaceAll("`", "\\`");
+  return JSON.stringify(file).slice(1, -1).replaceAll("`", "\\`");
 }
 
 /** @param {string} repository */
@@ -109,7 +104,7 @@ function defaultTokenWarning() {
 }
 
 /** @param {unknown} value @returns {value is string} */
-function isCommitSha(value) {
+export function isCommitSha(value) {
   return typeof value === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(value);
 }
 
@@ -121,9 +116,10 @@ function newestMergedPullRequest(pulls) {
 
   for (const pull of pulls) {
     if (isObject(pull) && pull.merged_at === null) continue;
-    const mergedTime = isObject(pull) && typeof pull.merged_at === "string"
-      ? Date.parse(pull.merged_at)
-      : Number.NaN;
+    const mergedTime =
+      isObject(pull) && typeof pull.merged_at === "string"
+        ? Date.parse(pull.merged_at)
+        : Number.NaN;
     const headSha = isObject(pull) && isObject(pull.head) ? pull.head.sha : null;
     if (!Number.isFinite(mergedTime) || !isCommitSha(headSha)) {
       throw new Error("GitHub returned invalid pull-request history");
@@ -160,10 +156,9 @@ function commitOutput(value) {
 }
 
 /** @param {string} file */
-function isRejectArtifact(file) {
+export function isRejectArtifact(file) {
   return (
-    file.endsWith(".rej") ||
-    (file.startsWith(".patchworks-rejects/") && file.endsWith(".patch"))
+    file.endsWith(".rej") || (file.startsWith(".patchworks-rejects/") && file.endsWith(".patch"))
   );
 }
 
@@ -213,15 +208,18 @@ function replaceRejectSection(body, rejectFiles, hadConflicts = false) {
   return `${body.trim()}${body.trim() ? "\n\n" : ""}${section}`;
 }
 
-/** @param {URL} url @param {string} token @param {typeof fetch} fetchImpl */
-async function requestJson(url, token, fetchImpl) {
+/** @param {URL} url @param {string} token @param {typeof fetch} fetchImpl @param {Record<string, string>} [post] */
+async function requestJson(url, token, fetchImpl, post) {
   const response = await fetchImpl(url, {
     headers: {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${token}`,
       "X-GitHub-Api-Version": "2022-11-28",
+      ...(post ? { "Content-Type": "application/json" } : {}),
     },
+    ...(post ? { method: "POST", body: JSON.stringify(post) } : {}),
     cache: "no-store",
+    redirect: "error",
     signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
   const body = await response.text();
@@ -314,7 +312,7 @@ export function writeCommandFile(file, entries, uuid = randomUUID) {
   if (!file) throw new Error("GitHub command file path is not available");
 
   for (const [name, rawValue] of Object.entries(entries)) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name)) {
       throw new Error(`Invalid GitHub output name: ${name}`);
     }
     const value = String(rawValue ?? "");
@@ -455,21 +453,130 @@ export async function guardPublish({
   repository,
   token,
 }) {
-  if (!token || (expectedBranch !== "absent" && !isCommitSha(expectedBranch))) {
-    throw new Error("Patchworks cannot verify the update branch without a token and a valid preflight branch snapshot");
+  verifyPublishSnapshot(token, expectedBranch);
+  await ensureNoOpenPull({ apiUrl, branch, fetchImpl, repository, token });
+  const { branchUrl } = updateEndpoints(apiUrl, repository, branch);
+  const branchSnapshot = await readBranchSnapshot(branchUrl, token, fetchImpl);
+  if (branchSnapshot !== expectedBranch) {
+    throw new Error(
+      `Update branch ${JSON.stringify(branch)} changed after preflight (expected ${expectedBranch}, found ${branchSnapshot}). Rerun the update to recheck branch safety.`,
+    );
   }
-  // The downstream action acquires its own push lease. This guard only catches changes visible during these reads.
-  const { openPullsUrl, branchUrl } = updateEndpoints(apiUrl, repository, branch);
+}
+
+/** @param {string} token @param {string} expectedBranch */
+export function verifyPublishSnapshot(token, expectedBranch) {
+  if (!token || (expectedBranch !== "absent" && !isCommitSha(expectedBranch))) {
+    throw new Error(
+      "Patchworks cannot verify the update branch without a token and a valid preflight branch snapshot",
+    );
+  }
+}
+
+/** @param {PublishContext} options */
+export async function ensureNoOpenPull({
+  apiUrl,
+  branch,
+  fetchImpl = globalThis.fetch,
+  repository,
+  token,
+}) {
+  const { openPullsUrl } = updateEndpoints(apiUrl, repository, branch);
   const { data: pulls } = await requestJson(openPullsUrl, token, fetchImpl);
   if (!Array.isArray(pulls)) {
     throw new Error("GitHub returned an invalid pull request response");
   }
   if (pulls.length > 0) {
-    throw new Error("An open Patchworks pull request appeared after preflight. Rerun the update to pick up the existing pull request.");
+    throw new Error(
+      "An open Patchworks pull request appeared after preflight. Rerun the update to pick up the existing pull request.",
+    );
   }
-  const branchSnapshot = await readBranchSnapshot(branchUrl, token, fetchImpl);
-  if (branchSnapshot !== expectedBranch) {
-    throw new Error(`Update branch ${JSON.stringify(branch)} changed after preflight (expected ${expectedBranch}, found ${branchSnapshot}). Rerun the update to recheck branch safety.`);
+}
+
+/** @param {unknown} value @param {string} repository @param {string} ref */
+function matchesPullRef(value, repository, ref) {
+  return (
+    isObject(value) &&
+    value.ref === ref &&
+    isObject(value.repo) &&
+    typeof value.repo.full_name === "string" &&
+    value.repo.full_name.toLowerCase() === repository.toLowerCase()
+  );
+}
+
+/**
+ * @param {unknown} pull
+ * @param {{ repository: string, branch: string, base: string, sha: string }} expected
+ */
+function publishedPullOutputs(pull, { repository, branch, base, sha }) {
+  if (
+    !isObject(pull) ||
+    pull.state !== "open" ||
+    !matchesPullRef(pull.head, repository, branch) ||
+    !isObject(pull.head) ||
+    pull.head.sha !== sha ||
+    !matchesPullRef(pull.base, repository, base) ||
+    typeof pull.html_url !== "string" ||
+    !pull.html_url ||
+    typeof pull.number !== "number" ||
+    !Number.isSafeInteger(pull.number) ||
+    pull.number < 1
+  ) {
+    return null;
+  }
+  return {
+    "pull-request-number": pull.number,
+    "pull-request-operation": "created",
+    "pull-request-url": pull.html_url,
+  };
+}
+
+/** @param {PublishContext & { base: string, body: string, title: string, sha: string }} options */
+export async function createUpdatePull({
+  apiUrl,
+  base,
+  body,
+  branch,
+  fetchImpl = globalThis.fetch,
+  repository,
+  sha,
+  title,
+  token,
+}) {
+  const { pullsUrl, openPullsUrl } = updateEndpoints(apiUrl, repository, branch);
+  pullsUrl.search = "";
+  const expected = { repository, branch, base, sha };
+  try {
+    const { data } = await requestJson(pullsUrl, token, fetchImpl, {
+      head: branch,
+      base,
+      title,
+      body,
+    });
+    const outputs = publishedPullOutputs(data, expected);
+    if (outputs) return outputs;
+    throw new Error("GitHub returned unexpected metadata for the created pull request");
+  } catch (error) {
+    const status = isObject(error) ? error.status : undefined;
+    if (typeof status === "number" && status < 500 && ![408, 409, 422].includes(status)) {
+      throw error;
+    }
+
+    // A lost response or duplicate-PR error can leave an open PR. Reconcile via GET only.
+    openPullsUrl.searchParams.set("base", base);
+    try {
+      const { data } = await requestJson(openPullsUrl, token, fetchImpl);
+      const outputs =
+        Array.isArray(data) && data.length === 1 ? publishedPullOutputs(data[0], expected) : null;
+      if (outputs) return outputs;
+    } catch (readError) {
+      throw new Error(
+        "Pull-request creation could not be confirmed. The follow-up lookup failed: " +
+          (readError instanceof Error ? readError.message : String(readError)),
+        { cause: error },
+      );
+    }
+    throw error;
   }
 }
 
@@ -486,7 +593,9 @@ function readTemplateRepository(workspace) {
       return "";
     }
     const config = /** @type {unknown} */ (JSON.parse(readFileSync(configPath, "utf8")));
-    return isObject(config) && isObject(config.template) && typeof config.template.repository === "string"
+    return isObject(config) &&
+      isObject(config.template) &&
+      typeof config.template.repository === "string"
       ? config.template.repository
       : "";
   } catch {
@@ -504,11 +613,7 @@ function templateAuthentication(repository, serverUrl, token) {
   } catch {
     return [];
   }
-  if (
-    server.protocol !== "https:" ||
-    server.username ||
-    server.password
-  ) {
+  if (server.protocol !== "https:" || server.username || server.password) {
     return [];
   }
 
@@ -549,16 +654,9 @@ function templateAuthentication(repository, serverUrl, token) {
   if (!authenticated) return [];
 
   const serverOrigin = server.origin;
-  const authentication = Buffer.from(`x-access-token:${token}`).toString(
-    "base64",
-  );
+  const authentication = Buffer.from(`x-access-token:${token}`).toString("base64");
   /** @type {[string, string][]} */
-  const entries = [
-    [
-      `http.${serverOrigin}/.extraheader`,
-      `AUTHORIZATION: basic ${authentication}`,
-    ],
-  ];
+  const entries = [[`http.${serverOrigin}/.extraheader`, `AUTHORIZATION: basic ${authentication}`]];
   if (rewriteFrom) entries.push([`url.${serverOrigin}/.insteadOf`, rewriteFrom]);
   return entries;
 }
@@ -584,11 +682,7 @@ export function resolvePackageSpec(actionPath, requestedSpec) {
       const code = character.codePointAt(0);
       return code !== undefined && (code < 32 || code === 127);
     });
-    if (
-      requestedSpec.length > 2_048 ||
-      /^[\s-]/.test(requestedSpec) ||
-      hasControlCharacter
-    ) {
+    if (requestedSpec.length > 2_048 || /^[\s-]/.test(requestedSpec) || hasControlCharacter) {
       throw new Error("patchworks-package must be a single safe npm package spec");
     }
     return requestedSpec;
@@ -596,7 +690,11 @@ export function resolvePackageSpec(actionPath, requestedSpec) {
 
   const manifestPath = join(actionPath, "packages", "patchworks", "package.json");
   const manifest = /** @type {unknown} */ (JSON.parse(readFileSync(manifestPath, "utf8")));
-  if (!isObject(manifest) || manifest.name !== "patchworks" || typeof manifest.version !== "string") {
+  if (
+    !isObject(manifest) ||
+    manifest.name !== "patchworks" ||
+    typeof manifest.version !== "string"
+  ) {
     throw new Error(`Invalid Patchworks package manifest at ${manifestPath}`);
   }
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(manifest.version)) {
@@ -642,14 +740,7 @@ export function runUpdate({
   delete env.GITHUB_TOKEN;
   delete env.PATCHWORKS_TOKEN;
 
-  appendGitConfig(
-    env,
-    templateAuthentication(
-      readTemplateRepository(workspace),
-      serverUrl,
-      token,
-    ),
-  );
+  appendGitConfig(env, templateAuthentication(readTemplateRepository(workspace), serverUrl, token));
 
   const result = spawn(
     "npm",
@@ -677,11 +768,10 @@ export function runUpdate({
 
 /** @param {string} workspace @param {typeof spawnSync} [spawn] */
 export function readChangedPaths(workspace, spawn = spawnSync) {
-  const result = spawn(
-    "git",
-    ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    { cwd: workspace, encoding: "utf8" },
-  );
+  const result = spawn("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
+    cwd: workspace,
+    encoding: "utf8",
+  });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(`git status failed with status ${result.status ?? "unknown"}`);
@@ -707,36 +797,22 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
 
   const changedFiles = readChangedPaths(workspace, spawn);
   const engineStatusValue = reportValue(report, "status", "status");
-  const engineStatus =
-    typeof engineStatusValue === "string" ? engineStatusValue : "";
+  const engineStatus = typeof engineStatusValue === "string" ? engineStatusValue : "";
   const reportedRejectFiles = safeJsonArray(
     reportValue(report, "rejectFiles", "reject_files"),
   ).filter(isRejectArtifact);
   const rejectFiles = [
-    ...new Set([
-      ...changedFiles.filter(isRejectArtifact),
-      ...reportedRejectFiles,
-    ]),
+    ...new Set([...changedFiles.filter(isRejectArtifact), ...reportedRejectFiles]),
   ].sort();
-  const reportedHadConflicts =
-    reportValue(report, "hadConflicts", "had_conflicts") === true;
+  const reportedHadConflicts = reportValue(report, "hadConflicts", "had_conflicts") === true;
   const hadConflicts =
-    reportedHadConflicts ||
-    engineStatus === "conflicts" ||
-    rejectFiles.length > 0;
+    reportedHadConflicts || engineStatus === "conflicts" || rejectFiles.length > 0;
   const workflowFiles = changedFiles.filter(
-    (file) =>
-      file.startsWith(WORKFLOW_PREFIX) && /\.ya?ml$/i.test(basename(file)),
+    (file) => file.startsWith(WORKFLOW_PREFIX) && /\.ya?ml$/i.test(basename(file)),
   );
-  const reportedHasChanges =
-    reportValue(report, "hasChanges", "has_changes") === true;
-  const hasChanges =
-    changedFiles.length > 0 || reportedHasChanges || hadConflicts;
-  const status = hadConflicts
-    ? "conflicts"
-    : hasChanges
-      ? "updates-ready"
-      : "up-to-date";
+  const reportedHasChanges = reportValue(report, "hasChanges", "has_changes") === true;
+  const hasChanges = changedFiles.length > 0 || reportedHasChanges || hadConflicts;
+  const status = hadConflicts ? "conflicts" : hasChanges ? "updates-ready" : "up-to-date";
 
   const rawBody = reportValue(report, "prBody", "pr_body");
   const prBody = replaceRejectSection(
@@ -796,9 +872,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
 /** @param {{ customToken: boolean, workflowFiles: string[] }} options */
 export function guardWorkflowChanges({ customToken, workflowFiles }) {
   if (!customToken && workflowFiles.length > 0) {
-    const listedFiles = workflowFiles
-      .map((file) => `- ${displayPath(file)}`)
-      .join("\n");
+    const listedFiles = workflowFiles.map((file) => `- ${displayPath(file)}`).join("\n");
     return {
       blocked: true,
       message:

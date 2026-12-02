@@ -25,11 +25,7 @@ import {
   validateRepository,
 } from "../../src/create/index";
 
-async function run(
-  executable: string,
-  args: string[],
-  cwd: string,
-): Promise<string> {
+async function run(executable: string, args: string[], cwd: string): Promise<string> {
   return await new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       cwd,
@@ -51,11 +47,7 @@ async function run(
         resolve(stdout.trimEnd());
         return;
       }
-      reject(
-        new Error(
-          `${executable} ${args.join(" ")} failed with ${code}: ${stderr}`,
-        ),
-      );
+      reject(new Error(`${executable} ${args.join(" ")} failed with ${code}: ${stderr}`));
     });
   });
 }
@@ -148,13 +140,9 @@ describe("createPatchworksCommitEnv", () => {
     expect(commitEnv.HOME).toBe("/Users/test");
     expect(commitEnv.GITHUB_TOKEN).toBe("token");
     expect(commitEnv.GIT_AUTHOR_NAME).toBe("octocat");
-    expect(commitEnv.GIT_AUTHOR_EMAIL).toBe(
-      "1234567+octocat@users.noreply.github.com",
-    );
+    expect(commitEnv.GIT_AUTHOR_EMAIL).toBe("1234567+octocat@users.noreply.github.com");
     expect(commitEnv.GIT_COMMITTER_NAME).toBe("octocat");
-    expect(commitEnv.GIT_COMMITTER_EMAIL).toBe(
-      "1234567+octocat@users.noreply.github.com",
-    );
+    expect(commitEnv.GIT_COMMITTER_EMAIL).toBe("1234567+octocat@users.noreply.github.com");
   });
 
   it("uses the username noreply form only when GitHub omits the actor ID", async () => {
@@ -163,9 +151,7 @@ describe("createPatchworksCommitEnv", () => {
       GITHUB_ACTOR: "github-actions[bot]",
     });
 
-    expect(commitEnv.GIT_AUTHOR_EMAIL).toBe(
-      "github-actions[bot]@users.noreply.github.com",
-    );
+    expect(commitEnv.GIT_AUTHOR_EMAIL).toBe("github-actions[bot]@users.noreply.github.com");
   });
 
   it("rejects missing actors and malformed actor IDs in GitHub Actions", async () => {
@@ -189,9 +175,7 @@ describe("createPatchworksCommitEnv", () => {
   });
 
   it("preserves configured local Git identity and fails clearly when absent", async () => {
-    const directory = await mkdtemp(
-      path.join(tmpdir(), "patchworks-create-identity-test-"),
-    );
+    const directory = await mkdtemp(path.join(tmpdir(), "patchworks-create-identity-test-"));
     try {
       const configuredPath = path.join(directory, ".gitconfig");
       await writeFile(
@@ -207,10 +191,7 @@ describe("createPatchworksCommitEnv", () => {
 
       await writeFile(configuredPath, "");
       await expect(
-        createPatchworksCommitEnv(
-          directory,
-          isolatedLocalGitEnvironment(configuredPath),
-        ),
+        createPatchworksCommitEnv(directory, isolatedLocalGitEnvironment(configuredPath)),
       ).rejects.toThrow("Git user identity is not configured");
     } finally {
       await rm(directory, { force: true, recursive: true });
@@ -218,9 +199,7 @@ describe("createPatchworksCommitEnv", () => {
   });
 
   it("prefers repository-local identity from the invocation directory", async () => {
-    const directory = await mkdtemp(
-      path.join(tmpdir(), "patchworks-create-local-identity-test-"),
-    );
+    const directory = await mkdtemp(path.join(tmpdir(), "patchworks-create-local-identity-test-"));
     try {
       const configPath = path.join(directory, ".gitconfig");
       await writeFile(
@@ -230,10 +209,7 @@ describe("createPatchworksCommitEnv", () => {
       const repository = path.join(directory, "repository");
       await initializeRepository(repository);
       await git(["config", "user.name", "Repository Creator"], repository);
-      await git(
-        ["config", "user.email", "repository@example.com"],
-        repository,
-      );
+      await git(["config", "user.email", "repository@example.com"], repository);
 
       const commitEnv = await createPatchworksCommitEnv(
         repository,
@@ -247,15 +223,10 @@ describe("createPatchworksCommitEnv", () => {
   });
 
   it("ignores Git environment overrides and rejects unsafe identities", async () => {
-    const directory = await mkdtemp(
-      path.join(tmpdir(), "patchworks-create-identity-safety-test-"),
-    );
+    const directory = await mkdtemp(path.join(tmpdir(), "patchworks-create-identity-safety-test-"));
     try {
       const configPath = path.join(directory, ".gitconfig");
-      await writeFile(
-        configPath,
-        "[user]\n\tname = Safe Creator\n\temail = safe@example.com\n",
-      );
+      await writeFile(configPath, "[user]\n\tname = Safe Creator\n\temail = safe@example.com\n");
       const env = isolatedLocalGitEnvironment(configPath);
       env.GIT_CONFIG_COUNT = "2";
       env.GIT_CONFIG_KEY_0 = "user.name";
@@ -271,17 +242,17 @@ describe("createPatchworksCommitEnv", () => {
         configPath,
         "[user]\n\tname = Unsafe <Creator>\n\temail = safe@example.com\n",
       );
-      await expect(
-        createPatchworksCommitEnv(directory, env),
-      ).rejects.toThrow("Git user.name contains characters");
+      await expect(createPatchworksCommitEnv(directory, env)).rejects.toThrow(
+        "Git user.name contains characters",
+      );
 
       await writeFile(
         configPath,
         '[user]\n\tname = "Unsafe\\nCreator"\n\temail = safe@example.com\n',
       );
-      await expect(
-        createPatchworksCommitEnv(directory, env),
-      ).rejects.toThrow("Git user.name contains characters");
+      await expect(createPatchworksCommitEnv(directory, env)).rejects.toThrow(
+        "Git user.name contains characters",
+      );
     } finally {
       await rm(directory, { force: true, recursive: true });
     }
@@ -290,12 +261,8 @@ describe("createPatchworksCommitEnv", () => {
 
 describe("repository input validation", () => {
   it("infers names from HTTPS, SSH, and local repositories", () => {
-    expect(inferRepositoryName("https://github.com/org/template.git")).toBe(
-      "template",
-    );
-    expect(inferRepositoryName("git@github.com:org/template.git")).toBe(
-      "template",
-    );
+    expect(inferRepositoryName("https://github.com/org/template.git")).toBe("template");
+    expect(inferRepositoryName("git@github.com:org/template.git")).toBe("template");
     expect(inferRepositoryName("/tmp/template.git/")).toBe("template");
   });
 
@@ -303,12 +270,12 @@ describe("repository input validation", () => {
     expect(() => validateRepository("--upload-pack=malicious")).toThrow(
       "Invalid template repository",
     );
-    expect(() =>
-      validateRepository("https://token@github.com/org/template.git"),
-    ).toThrow("must not contain embedded credentials");
-    expect(() =>
-      validateRepository("https://github.com/org/template.git?token=secret"),
-    ).toThrow("must not contain a query string or fragment");
+    expect(() => validateRepository("https://token@github.com/org/template.git")).toThrow(
+      "must not contain embedded credentials",
+    );
+    expect(() => validateRepository("https://github.com/org/template.git?token=secret")).toThrow(
+      "must not contain a query string or fragment",
+    );
   });
 
   it("rejects empty values and URLs without a repository name", () => {
@@ -316,12 +283,10 @@ describe("repository input validation", () => {
     expect(() => inferRepositoryName("https://github.com/")).toThrow(
       "Unable to determine a destination",
     );
-    expect(() => validateRepository("https://[")).toThrow(
-      "Invalid template repository URL",
+    expect(() => validateRepository("https://[")).toThrow("Invalid template repository URL");
+    expect(() => validateRepository("ssh://git:secret@github.com/org/template.git")).toThrow(
+      "must not contain embedded credentials",
     );
-    expect(() =>
-      validateRepository("ssh://git:secret@github.com/org/template.git"),
-    ).toThrow("must not contain embedded credentials");
   });
 });
 
@@ -332,9 +297,7 @@ describe("buildPatchworksWorkflow", () => {
     expect(workflow).toContain("group: patchworks-${{ github.repository }}");
     expect(workflow).toContain("cancel-in-progress: false");
     expect(workflow).toContain("uses: ludicroushq/patchworks@v1.2.3");
-    expect(workflow).toContain(
-      "token: ${{ secrets.PATCHWORKS_TOKEN }}",
-    );
+    expect(workflow).toContain("token: ${{ secrets.PATCHWORKS_TOKEN }}");
     expect(workflow).toContain("Workflows write access");
     expect(workflow).toContain("private and cross-repository");
     expect(workflow).toContain("trigger normal CI");
@@ -345,19 +308,14 @@ describe("createRepository", () => {
   let temporaryRoot: string;
   let createEnv: NodeJS.ProcessEnv;
 
-  function create(
-    options: Omit<Parameters<typeof createRepository>[0], "env">,
-  ) {
+  function create(options: Omit<Parameters<typeof createRepository>[0], "env">) {
     return createRepository({ ...options, env: createEnv });
   }
 
   beforeEach(async () => {
     temporaryRoot = await mkdtemp(path.join(tmpdir(), "patchworks-create-test-"));
     const configPath = path.join(temporaryRoot, ".gitconfig");
-    await writeFile(
-      configPath,
-      "[user]\n\tname = Local Creator\n\temail = creator@example.com\n",
-    );
+    await writeFile(configPath, "[user]\n\tname = Local Creator\n\temail = creator@example.com\n");
     createEnv = isolatedLocalGitEnvironment(configPath);
   });
 
@@ -387,23 +345,12 @@ describe("createRepository", () => {
       "name: existing\n",
     );
     await git(
-      [
-        "add",
-        ".gitignore",
-        "binary.dat",
-        "run.sh",
-        ".github/workflows/existing.yaml",
-      ],
+      ["add", ".gitignore", "binary.dat", "run.sh", ".github/workflows/existing.yaml"],
       template,
     );
     await git(["add", "--force", "ignored.txt"], template);
     await git(
-      [
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        `160000,${dependencyCommit},vendor/dependency`,
-      ],
+      ["update-index", "--add", "--cacheinfo", `160000,${dependencyCommit},vendor/dependency`],
       template,
     );
     await git(["commit", "-m", "template tree"], template);
@@ -428,21 +375,16 @@ describe("createRepository", () => {
         " ",
       ),
     ).toEqual([initialCommit]);
-    expect(await git(["rev-parse", `${initialCommit}^{tree}`], destination)).toBe(
-      templateTree,
+    expect(await git(["rev-parse", `${initialCommit}^{tree}`], destination)).toBe(templateTree);
+    expect(await git(["diff", "--name-status", initialCommit, "HEAD"], destination)).toBe(
+      "A\t.github/workflows/patchworks.yaml\nA\t.patchworks.json",
     );
-    expect(await git(["show", `${initialCommit}:ignored.txt`], destination)).toBe(
-      "tracked anyway",
+    expect(await git(["show", `${initialCommit}:ignored.txt`], destination)).toBe("tracked anyway");
+    expect(await git(["ls-tree", initialCommit, "run.sh"], destination)).toMatch(/^100755 blob /);
+    expect(await git(["ls-tree", initialCommit, "vendor/dependency"], destination)).toMatch(
+      new RegExp(`^160000 commit ${dependencyCommit}`),
     );
-    expect(await git(["ls-tree", initialCommit, "run.sh"], destination)).toMatch(
-      /^100755 blob /,
-    );
-    expect(
-      await git(["ls-tree", initialCommit, "vendor/dependency"], destination),
-    ).toMatch(new RegExp(`^160000 commit ${dependencyCommit}`));
-    expect([...await readFile(path.join(destination, "binary.dat"))]).toEqual([
-      0, 1, 2, 255,
-    ]);
+    expect([...(await readFile(path.join(destination, "binary.dat")))]).toEqual([0, 1, 2, 255]);
 
     const config = JSON.parse(
       await readFile(path.join(destination, ".patchworks.json"), "utf8"),
@@ -458,19 +400,12 @@ describe("createRepository", () => {
       path.join(destination, ".github", "workflows", "patchworks.yaml"),
       "utf8",
     );
-    expect(generatedWorkflow).toContain(
-      `uses: ludicroushq/patchworks@v${packageVersion}`,
-    );
-    expect(generatedWorkflow).toContain(
-      "token: ${{ secrets.PATCHWORKS_TOKEN }}",
-    );
+    expect(generatedWorkflow).toContain(`uses: ludicroushq/patchworks@v${packageVersion}`);
+    expect(generatedWorkflow).toContain("token: ${{ secrets.PATCHWORKS_TOKEN }}");
     expect(await git(["remote"], destination)).toBe("");
     expect(await git(["status", "--porcelain"], destination)).toBe("");
 
-    const identities = await git(
-      ["log", "-2", "--format=%an <%ae> / %cn <%ce>"],
-      destination,
-    );
+    const identities = await git(["log", "-2", "--format=%an <%ae> / %cn <%ce>"], destination);
     expect(identities.split("\n")).toEqual([
       "Local Creator <creator@example.com> / Local Creator <creator@example.com>",
       "Local Creator <creator@example.com> / Local Creator <creator@example.com>",
@@ -484,34 +419,27 @@ describe("createRepository", () => {
     await commitAll(template);
     const destination = path.join(temporaryRoot, "generated");
 
-    await expect(
-      create({ branch: "main", destination, repoUrl: template }),
-    ).rejects.toThrow("already contains '.patchworks.json'");
+    await expect(create({ branch: "main", destination, repoUrl: template })).rejects.toThrow(
+      "already contains '.patchworks.json'",
+    );
     expect(await exists(destination)).toBe(false);
     expect(
-      (await readdir(temporaryRoot)).some((name) =>
-        name.startsWith(".patchworks-create-"),
-      ),
+      (await readdir(temporaryRoot)).some((name) => name.startsWith(".patchworks-create-")),
     ).toBe(false);
   });
 
   it("rejects an existing generated workflow without overwriting it", async () => {
     const template = path.join(temporaryRoot, "template");
     await initializeRepository(template);
-    const workflow = path.join(
-      template,
-      ".github",
-      "workflows",
-      "patchworks.yaml",
-    );
+    const workflow = path.join(template, ".github", "workflows", "patchworks.yaml");
     await mkdir(path.dirname(workflow), { recursive: true });
     await writeFile(workflow, "name: template-owned\n");
     await commitAll(template);
     const destination = path.join(temporaryRoot, "generated");
 
-    await expect(
-      create({ branch: "main", destination, repoUrl: template }),
-    ).rejects.toThrow("already contains '.github/workflows/patchworks.yaml'");
+    await expect(create({ branch: "main", destination, repoUrl: template })).rejects.toThrow(
+      "already contains '.github/workflows/patchworks.yaml'",
+    );
     expect(await exists(destination)).toBe(false);
   });
 
@@ -524,12 +452,10 @@ describe("createRepository", () => {
     await commitAll(template);
     const destination = path.join(temporaryRoot, "generated");
 
-    await expect(
-      create({ branch: "main", destination, repoUrl: template }),
-    ).rejects.toThrow("'.github' is not a directory");
-    expect(await exists(path.join(outside, "workflows", "patchworks.yaml"))).toBe(
-      false,
+    await expect(create({ branch: "main", destination, repoUrl: template })).rejects.toThrow(
+      "'.github' is not a directory",
     );
+    expect(await exists(path.join(outside, "workflows", "patchworks.yaml"))).toBe(false);
     expect(await exists(destination)).toBe(false);
   });
 
@@ -547,9 +473,7 @@ describe("createRepository", () => {
     expect(await exists(destination)).toBe(true);
     expect(await readdir(destination)).toEqual([]);
     expect(
-      (await readdir(temporaryRoot)).some((name) =>
-        name.startsWith(".patchworks-create-"),
-      ),
+      (await readdir(temporaryRoot)).some((name) => name.startsWith(".patchworks-create-")),
     ).toBe(false);
   });
 
@@ -568,11 +492,40 @@ describe("createRepository", () => {
       repoUrl: pathToFileURL(template).href,
     });
 
-    expect(await readFile(path.join(destination, "README.md"), "utf8")).toBe(
-      "template\n",
-    );
+    expect(await readFile(path.join(destination, "README.md"), "utf8")).toBe("template\n");
     expect(process.cwd()).toBe(originalWorkingDirectory);
     expect(await git(["rev-list", "--count", "HEAD"], destination)).toBe("2");
+  });
+
+  it("uses caller Git configuration for discovery and cloning with isolated commit attribution", async () => {
+    const template = path.join(temporaryRoot, "template");
+    await initializeRepository(template);
+    await writeFile(path.join(template, "README.md"), "template\n");
+    await commitAll(template);
+    await git(["branch", "-m", "trunk"], template);
+    const repositoryAlias = pathToFileURL(path.join(temporaryRoot, "template-alias")).href;
+    const destination = path.join(temporaryRoot, "generated");
+
+    const result = await createRepository({
+      destination,
+      env: {
+        ...createEnv,
+        GIT_CONFIG_COUNT: "2",
+        GIT_CONFIG_KEY_0: `url.${pathToFileURL(template).href}.insteadOf`,
+        GIT_CONFIG_VALUE_0: repositoryAlias,
+        GIT_CONFIG_KEY_1: "user.name",
+        GIT_CONFIG_VALUE_1: "Clone-only Creator",
+        GIT_COMMITTER_NAME: "Clone-only Committer",
+      },
+      repoUrl: repositoryAlias,
+    });
+
+    expect(result.branch).toBe("trunk");
+    expect(await git(["branch", "--show-current"], destination)).toBe("trunk");
+    expect(await git(["log", "-2", "--format=%an / %cn"], destination)).toBe(
+      "Local Creator / Local Creator\nLocal Creator / Local Creator",
+    );
+    expect(await git(["status", "--porcelain"], destination)).toBe("");
   });
 
   it("rejects invalid branches before creating temporary files", async () => {
@@ -594,9 +547,7 @@ describe("createRepository", () => {
     ).rejects.toThrow("Invalid template branch");
     expect(await exists(destination)).toBe(false);
     expect(
-      (await readdir(temporaryRoot)).some((name) =>
-        name.startsWith(".patchworks-create-"),
-      ),
+      (await readdir(temporaryRoot)).some((name) => name.startsWith(".patchworks-create-")),
     ).toBe(false);
   });
 
@@ -621,9 +572,7 @@ describe("createRepository", () => {
     ).rejects.toThrow("Git user identity is not configured");
     expect(await exists(destination)).toBe(false);
     expect(
-      (await readdir(temporaryRoot)).some((name) =>
-        name.startsWith(".patchworks-create-"),
-      ),
+      (await readdir(temporaryRoot)).some((name) => name.startsWith(".patchworks-create-")),
     ).toBe(false);
   });
 
@@ -638,14 +587,10 @@ describe("createRepository", () => {
         repoUrl: path.join(temporaryRoot, "missing-template"),
       }),
     ).rejects.toThrow("git clone");
-    expect(progress).toContain(
-      "Could not detect the default branch; falling back to main.",
-    );
+    expect(progress).toContain("Could not detect the default branch; falling back to main.");
     expect(await exists(destination)).toBe(false);
     expect(
-      (await readdir(temporaryRoot)).some((name) =>
-        name.startsWith(".patchworks-create-"),
-      ),
+      (await readdir(temporaryRoot)).some((name) => name.startsWith(".patchworks-create-")),
     ).toBe(false);
   });
 
@@ -692,9 +637,7 @@ describe("createRepository", () => {
         repoUrl: "template",
       }),
     ).rejects.toThrow("already exists");
-    expect(await readFile(path.join(nonEmptyDestination, "keep.txt"), "utf8")).toBe(
-      "keep\n",
-    );
+    expect(await readFile(path.join(nonEmptyDestination, "keep.txt"), "utf8")).toBe("keep\n");
     expect(await readFile(fileDestination, "utf8")).toBe("do not replace\n");
   });
 });

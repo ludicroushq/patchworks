@@ -4,7 +4,8 @@
   "type": "module",
   "packageManager": "bun@1.4.4",
   "engines": {
-    "bun": ">=1.4.4"
+    "bun": ">=1.4.4",
+    "node": ">=24.22.2"
   },
   "workspaces": [
     "packages/*",
@@ -17,27 +18,34 @@
   "scripts": {
     "build": "bun run --filter patchworks build && bun run --filter @patchworks/docs build",
     "changeset": "changeset",
-    "check": "bun run --sequential lint typecheck build test:coverage test:package",
+    "check": "bun run --sequential lint format:check typecheck build test:coverage verify:package knip",
     "clean": "bun run --filter patchworks --filter @patchworks/docs clean && rm -rf node_modules packages/*/node_modules docs/node_modules coverage",
     "dev": "bun run --parallel --filter patchworks --filter @patchworks/docs dev",
     "dev:docs": "bun run --filter @patchworks/docs dev",
     "lint": "oxlint .",
     "lint:fix": "oxlint . --fix",
     "preview:publish": "pkg-pr-new publish --comment=update --packageManager=bun './packages/patchworks'",
-    "release": "bun run build && bun run test:package && changeset publish",
+    "release": "bun run build && bun run verify:package && changeset publish",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
-    "typecheck": "bun run --filter patchworks --filter @patchworks/docs typecheck && tsc -p action && tsc -p tsconfig.test.json",
+    "typecheck": "bun run --filter patchworks --filter @patchworks/docs typecheck && tsc -p action && tsc -p tsconfig.json",
     "version": "changeset version && bun install",
-    "test:package": "bun tooling/package-artifacts.ts"
+    "test:package": "bun run --filter patchworks build && bun run verify:package",
+    "format": "oxfmt --write action tooling packages/patchworks/src packages/patchworks/test docs/src vitest.config.ts",
+    "format:check": "oxfmt --check action tooling packages/patchworks/src packages/patchworks/test docs/src vitest.config.ts",
+    "knip": "knip",
+    "verify:package": "bun tooling/package-artifacts.ts"
   },
   "devDependencies": {
+    "@actions/expressions": "0.3.62",
     "@arethetypeswrong/cli": "^0.18.5",
     "@changesets/cli": "^2.31.1",
     "@types/bun": "1.4.4",
     "@types/node": "^24.13.3",
     "@vitest/coverage-v8": "4.1.10",
+    "knip": "6.40.0",
+    "oxfmt": "0.76.0",
     "oxlint": "^1.75.0",
     "oxlint-tsgolint": "7.0.2005",
     "pkg-pr-new": "^0.0.75",

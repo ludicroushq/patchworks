@@ -7,16 +7,13 @@ export type CommandResult = {
   code: number;
 };
 
-export type RunOptions = {
+type RunOptions = {
   allowFailure?: boolean;
   input?: string;
   maxOutputBytes?: number;
 };
 
-export type GitRunner = (
-  args: readonly string[],
-  options?: RunOptions,
-) => Promise<CommandResult>;
+export type GitRunner = (args: readonly string[], options?: RunOptions) => Promise<CommandResult>;
 
 const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024 * 1024;
 
@@ -47,8 +44,7 @@ export function createGitRunner(workspace: string): GitRunner {
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
-      const maxOutputBytes =
-        options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+      const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
       let outputBytes = 0;
       let outputLimitError: Error | undefined;
       let inputError: Error | undefined;

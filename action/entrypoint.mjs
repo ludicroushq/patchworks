@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { publishUpdate } from "./publisher.mjs";
 import {
   appendSummary,
   collectReport,
@@ -72,9 +73,7 @@ async function main() {
     case "guard-workflows": {
       const result = guardWorkflowChanges({
         customToken: process.env.PATCHWORKS_CUSTOM_TOKEN === "true",
-        workflowFiles: parseWorkflowFiles(
-          process.env.PATCHWORKS_WORKFLOW_FILES_JSON || "[]",
-        ),
+        workflowFiles: parseWorkflowFiles(process.env.PATCHWORKS_WORKFLOW_FILES_JSON || "[]"),
       });
       if (result.blocked) {
         writeError(result.message);
@@ -88,6 +87,24 @@ async function main() {
         ...githubContext(),
         expectedBranch: process.env.PATCHWORKS_EXPECTED_BRANCH || "",
       });
+      return;
+    }
+
+    case "publish": {
+      const outputs = await publishUpdate({
+        ...githubContext(),
+        author: process.env.PATCHWORKS_AUTHOR || "",
+        base: process.env.PATCHWORKS_BASE || "",
+        body: process.env.PATCHWORKS_PR_BODY || "",
+        commitMessage: process.env.PATCHWORKS_COMMIT_MESSAGE || "",
+        committer: process.env.PATCHWORKS_COMMITTER || "",
+        expectedBranch: process.env.PATCHWORKS_EXPECTED_BRANCH || "",
+        rejectFiles: parseWorkflowFiles(process.env.PATCHWORKS_REJECT_FILES_JSON || "[]"),
+        serverUrl: process.env.PATCHWORKS_SERVER_URL || "https://github.com",
+        title: process.env.PATCHWORKS_PR_TITLE || "",
+        workspace: process.env.PATCHWORKS_WORKSPACE || process.cwd(),
+      });
+      writeCommandFile(process.env.GITHUB_OUTPUT, outputs);
       return;
     }
 

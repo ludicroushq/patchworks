@@ -110,9 +110,7 @@ export async function rollbackPatch(
     );
   }
   for (const file of recovery.artifactFiles) {
-    await attemptCleanup(failures, `Remove ${file}`, () =>
-      removeGeneratedPath(workspace, file),
-    );
+    await attemptCleanup(failures, `Remove ${file}`, () => removeGeneratedPath(workspace, file));
   }
   const directories = [...recovery.artifactDirectories].sort(
     (left, right) => right.length - left.length,

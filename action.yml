@@ -80,7 +80,7 @@ outputs:
     description: "Newly created Patchworks pull request number"
     value: ${{ steps.pull_request.outputs.pull-request-number }}
   pull-request-operation:
-    description: "Operation reported by create-pull-request"
+    description: "Operation reported by the Patchworks publisher"
     value: ${{ steps.pull_request.outputs.pull-request-operation }}
   permission-check:
     description: "Result of the repository pull-request permission preflight"
@@ -157,17 +157,23 @@ runs:
     - name: Create Patchworks pull request
       if: steps.preflight.outputs.skip != 'true' && steps.patchworks.outputs.has_changes == 'true'
       id: pull_request
-      uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
-      with:
-        add-paths: "."
-        author: ${{ inputs.author || format('{0} <{1}+{0}@users.noreply.github.com>', github.actor, github.actor_id) }}
-        base: ${{ inputs.base || github.event.repository.default_branch }}
-        branch: ${{ inputs.branch }}
-        commit-message: ${{ steps.patchworks.outputs.commit_message }}
-        committer: ${{ inputs.committer || format('{0} <{1}+{0}@users.noreply.github.com>', github.actor, github.actor_id) }}
-        title: ${{ steps.patchworks.outputs.pr_title }}
-        body: ${{ steps.patchworks.outputs.pr_body }}
-        token: ${{ inputs.token || env.GITHUB_TOKEN || github.token }}
+      shell: bash
+      env:
+        PATCHWORKS_API_URL: ${{ github.api_url }}
+        PATCHWORKS_AUTHOR: ${{ inputs.author || format('{0} <{1}+{0}@users.noreply.github.com>', github.actor, github.actor_id) }}
+        PATCHWORKS_BASE: ${{ inputs.base || github.event.repository.default_branch }}
+        PATCHWORKS_BRANCH: ${{ inputs.branch }}
+        PATCHWORKS_COMMIT_MESSAGE: ${{ steps.patchworks.outputs.commit_message }}
+        PATCHWORKS_COMMITTER: ${{ inputs.committer || format('{0} <{1}+{0}@users.noreply.github.com>', github.actor, github.actor_id) }}
+        PATCHWORKS_EXPECTED_BRANCH: ${{ steps.preflight.outputs.branch_snapshot }}
+        PATCHWORKS_PR_BODY: ${{ steps.patchworks.outputs.pr_body }}
+        PATCHWORKS_PR_TITLE: ${{ steps.patchworks.outputs.pr_title }}
+        PATCHWORKS_REJECT_FILES_JSON: ${{ steps.patchworks.outputs.reject_files_json }}
+        PATCHWORKS_REPOSITORY: ${{ github.repository }}
+        PATCHWORKS_SERVER_URL: ${{ github.server_url }}
+        PATCHWORKS_TOKEN: ${{ inputs.token || env.GITHUB_TOKEN || github.token }}
+        PATCHWORKS_WORKSPACE: ${{ github.workspace }}
+      run: node "$GITHUB_ACTION_PATH/action/entrypoint.mjs" publish
 
 branding:
   icon: "copy"

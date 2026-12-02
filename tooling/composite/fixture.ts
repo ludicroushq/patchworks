@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { base, branch, git, repository, run, serverUrl } from "./runner";
+
+export const branchRef = `refs/heads/${branch}`;
+export const pullUrl = `${serverUrl}/${repository}/pull/7`;
+export const workflowFile = ".github/workflows/fixture.yml";
+export const templateSubject = "Update fixture template";
+export const templateBody = "Template commit body for the composite workflow.\n\nSecond paragraph.";
+
+type FixtureOptions = {
+  change: "none" | "clean" | "conflict" | "workflow";
+  token: string;
+  race?: "absent" | "existing";
+  interruptPull?: boolean;
+};
+
+type PullRequest = { head: string; base: string; title: string; body: string };
+type TransportEvent = { command: string; code: number; args?: string[]; stderr?: string };
+
+async function commit(cwd: string, env: NodeJS.ProcessEnv, message: string, body?: string) {
+  await git(cwd, env, "add", "--all");
+  await git(
+    cwd,
+    env,
+    "-c",
+    "user.name=Patchworks Fixture",
+    "-c",
+    "user.email=git@patchworks.invalid",
+    "commit",
+    "-m",
+    message,
+    ...(body ? ["-m", body] : []),
+  );
+  return git(cwd, env, "rev-parse", "HEAD");
+}
+
+export async function createFixture(root: string, env: NodeJS.ProcessEnv, options: FixtureOptions) {
+  const template = join(root, "template");
+  const project = join(root, "project");
+  const remote = join(root, "project.git");
+  const transportLog = join(root, "transport.jsonl");
+  await writeFile(transportLog, "");
+  for (const directory of [template, project]) {
+    await mkdir(directory);
+    await git(directory, env, "init", "--initial-branch", base);
+  }
+
+  await writeFile(join(template, "sample.txt"), "version one\n");
+  const current = await commit(template, env, "Initial fixture template");
+  let next = current;
+  if (options.change === "workflow") {
+    await mkdir(join(template, ".github", "workflows"), { recursive: true });
+    await writeFile(join(template, workflowFile), "name: Fixture workflow\non: [push]\n");
+  } else if (options.change !== "none") {
+    await writeFile(join(template, "sample.txt"), "version two\n");
+  }
+  if (options.change !== "none") next = await commit(template, env, templateSubject, templateBody);
+
+  await writeFile(
+    join(project, "sample.txt"),
+    options.change === "conflict" ? "consumer's own version\n" : "version one\n",
+  );
+  await writeFile(
+    join(project, ".patchworks.json"),
+    JSON.stringify({
+      version: "0.1.3",
+      template: { branch: base, repository: template },
+      commit: current,
+    }),
+  );
+  const baseCommit = await commit(project, env, "Initial fixture project");
+  await git(root, env, "clone", "--bare", project, remote);
+
+  const mergedHead = options.race === "existing" ? baseCommit : undefined;
+  if (mergedHead) await git(remote, env, "update-ref", branchRef, mergedHead);
+
+  let competingCommit: string | undefined;
+  if (options.race) {
+    await writeFile(join(project, "competing.txt"), "ordinary contributor commit\n");
+    competingCommit = await commit(project, env, "Contributor update");
+  }
+
+  const fixtureEnv = {
+    ...env,
+    PATCHWORKS_FIXTURE_REMOTE: remote,
+    PATCHWORKS_FIXTURE_REF: branchRef,
+    PATCHWORKS_FIXTURE_TRANSPORT_LOG: transportLog,
+    ...(options.race ? { PATCHWORKS_FIXTURE_COMPETITOR: project } : {}),
+  };
+  async function readRef(ref = branchRef) {
+    const result = await run(["git", "rev-parse", "--verify", "--quiet", ref], remote, fixtureEnv);
+    if (result.code === 1 && !result.stderr) return undefined;
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  async function readTransport(): Promise<TransportEvent[]> {
+    return (await readFile(transportLog, "utf8"))
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as TransportEvent);
+  }
+
+  const pulls: PullRequest[] = [];
+  const apiErrors: unknown[] = [];
+  const requests: string[] = [];
+  let openPull: object | undefined;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      try {
+        assert.equal(request.headers.get("authorization"), `Bearer ${options.token}`);
+        const url = new URL(request.url);
+        const path = decodeURIComponent(url.pathname);
+        if (request.method === "GET" && path === `/repos/${repository}/git/ref/heads/${branch}`) {
+          requests.push("branch");
+          const sha = await readRef();
+          return sha
+            ? Response.json({ object: { sha } })
+            : Response.json({ message: "Not found" }, { status: 404 });
+        }
+        assert.equal(path, `/repos/${repository}/pulls`, "Unexpected fixture API path");
+        if (request.method === "GET") {
+          assert.equal(url.searchParams.get("head"), `fixtures:${branch}`);
+          const state = url.searchParams.get("state");
+          requests.push(`pulls:${state}`);
+          if (state === "open") return Response.json(openPull ? [openPull] : []);
+          assert.equal(state, "closed");
+          return Response.json(
+            mergedHead ? [{ merged_at: "2026-01-01T00:00:00Z", head: { sha: mergedHead } }] : [],
+          );
+        }
+
+        assert.equal(request.method, "POST");
+        requests.push("create pull");
+        const pull = (await request.json()) as PullRequest;
+        assert.equal(pull.head, branch);
+        assert.equal(pull.base, base);
+        assert.ok(pull.title?.trim());
+        assert.ok(pull.body?.trim());
+        assert.equal(openPull, undefined, "Unexpected duplicate PR creation");
+        const sha = await readRef();
+        assert.ok(sha, "The branch must be pushed before PR creation");
+        pulls.push(pull);
+        if (options.interruptPull) {
+          return Response.json({ message: "Fixture PR creation unavailable" }, { status: 503 });
+        }
+        openPull = {
+          number: 7,
+          state: "open",
+          html_url: pullUrl,
+          head: { ref: branch, sha, repo: { full_name: repository } },
+          base: { ref: base, repo: { full_name: repository } },
+        };
+        return Response.json(openPull, { status: 201 });
+      } catch (error) {
+        apiErrors.push(error);
+        return Response.json({ message: "Unexpected fixture request" }, { status: 500 });
+      }
+    },
+  });
+
+  return {
+    env: fixtureEnv,
+    remote,
+    baseCommit,
+    competingCommit,
+    current,
+    next,
+    mergedHead,
+    apiUrl: server.url.href,
+    apiErrors,
+    requests,
+    pulls,
+    readRef,
+    readTransport,
+    close: () => server.stop(true),
+  };
+}

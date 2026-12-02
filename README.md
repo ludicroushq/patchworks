@@ -119,9 +119,10 @@ human conflict resolutions. It also refuses to reuse an update branch unless
 its head exactly matches the newest merged Patchworks pull request, protecting
 orphaned or human commits. Because `GITHUB_TOKEN` cannot read the repository's
 Actions administration setting, Patchworks warns you to enable pull-request
-creation instead of claiming it verified that setting. Prepared changes are
-committed and opened with
-[`peter-evans/create-pull-request`](https://github.com/peter-evans/create-pull-request).
+creation instead of claiming it verified that setting. Patchworks pushes
+prepared changes only if the update branch still matches preflight, then
+opens the pull request. If the push succeeds and PR creation fails, the Action
+reports the surviving branch and commit for recovery.
 
 Newly generated workflows pin the exact Patchworks action version that created
 them. Upgrade that `v<semver>` tag deliberately (or pin a full commit SHA); it
@@ -156,6 +157,9 @@ mise install
 mise exec -- bun install --frozen-lockfile
 mise exec -- bun run check
 ```
+
+Run `bun run test:package` to build and verify the CLI tarball and Action
+workflow locally.
 
 The published CLI lives in `packages/patchworks`, the documentation site lives
 in `docs`, and the root GitHub Action is implemented by `action.yml` and

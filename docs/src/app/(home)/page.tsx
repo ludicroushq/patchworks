@@ -6,8 +6,7 @@ export default function HomePage() {
       <div className="max-w-3xl text-center">
         <h1 className="mb-4 text-4xl font-extrabold md:text-5xl">Patchworks</h1>
         <p className="mb-6 text-xl text-fd-muted-foreground">
-          Automatically sync your repository with updates from its template
-          source.
+          Automatically sync your repository with updates from its template source.
         </p>
 
         <div className="flex flex-wrap justify-center gap-4 mb-12">
@@ -31,18 +30,16 @@ export default function HomePage() {
           <div className="rounded-lg border p-6">
             <h2 className="mb-2 text-xl font-bold">Problem</h2>
             <p className="text-fd-muted-foreground">
-              When you clone a template repository, you lose the connection to
-              the original template. If the template author fixes a bug or makes
-              an improvement, there's no easy way to pull those changes into
-              your repository.
+              When you clone a template repository, you lose the connection to the original
+              template. If the template author fixes a bug or makes an improvement, there's no easy
+              way to pull those changes into your repository.
             </p>
           </div>
           <div className="rounded-lg border p-6">
             <h2 className="mb-2 text-xl font-bold">Solution</h2>
             <p className="text-fd-muted-foreground">
-              Patchworks creates an automated system that tracks which template
-              repository your project was based on and helps you stay updated
-              with changes.
+              Patchworks creates an automated system that tracks which template repository your
+              project was based on and helps you stay updated with changes.
             </p>
           </div>
         </div>

@@ -21,5 +21,19 @@
     "denyWarnings": true,
     "reportUnusedDisableDirectives": "error",
     "typeAware": true
-  }
+  },
+  "rules": {
+    "eslint/no-shadow": "error",
+    "typescript/no-unnecessary-type-conversion": "error"
+  },
+  "overrides": [
+    {
+      "files": [
+        "packages/patchworks/src/**/*.ts"
+      ],
+      "rules": {
+        "eslint/preserve-caught-error": "error"
+      }
+    }
+  ]
 }

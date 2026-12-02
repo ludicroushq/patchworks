@@ -2,11 +2,7 @@ import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  applyPatchSafely,
-  type CommandResult,
-  type GitRunner,
-} from "../../src/update/index.js";
+import { applyPatchSafely, type CommandResult, type GitRunner } from "../../src/update/index.js";
 
 function result(code: number, stdout = "", stderr = ""): CommandResult {
   return { code, stdout, stderr };
@@ -45,14 +41,7 @@ describe("applyPatchSafely", () => {
     });
     expect(runner).toHaveBeenNthCalledWith(
       1,
-      [
-        "apply",
-        "--check",
-        "--index",
-        "--binary",
-        "--whitespace=nowarn",
-        patchFile,
-      ],
+      ["apply", "--check", "--index", "--binary", "--whitespace=nowarn", patchFile],
       { allowFailure: true },
     );
     expect(runner).toHaveBeenNthCalledWith(2, [
@@ -106,15 +95,7 @@ describe("applyPatchSafely", () => {
       diagnostic: "patch failed",
     });
     expect(
-      await readFile(
-        path.join(
-          workspace,
-          ".patchworks-rejects",
-          commit,
-          "template.patch",
-        ),
-        "utf8",
-      ),
+      await readFile(path.join(workspace, ".patchworks-rejects", commit, "template.patch"), "utf8"),
     ).toBe("patch contents\n");
   });
 
@@ -126,12 +107,7 @@ describe("applyPatchSafely", () => {
         recursive: true,
       }),
     );
-    const artifact = path.join(
-      workspace,
-      ".patchworks-rejects",
-      commit,
-      "template.patch",
-    );
+    const artifact = path.join(workspace, ".patchworks-rejects", commit, "template.patch");
     await writeFile(artifact, "keep me\n");
 
     await expect(

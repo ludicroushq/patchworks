@@ -1,11 +1,5 @@
 import { constants } from "node:fs";
-import {
-  copyFile,
-  lstat,
-  mkdir,
-  readdir,
-  rename,
-} from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, rename } from "node:fs/promises";
 import path from "node:path";
 import type { GitRunner } from "../core/git.js";
 
@@ -54,10 +48,7 @@ export function resolveSafePath(workspace: string, relativePath: string): string
   return resolved;
 }
 
-export async function assertSafeAncestors(
-  workspace: string,
-  filePath: string,
-): Promise<void> {
+export async function assertSafeAncestors(workspace: string, filePath: string): Promise<void> {
   const relative = path.relative(workspace, path.dirname(filePath));
   if (!relative || relative === ".") {
     return;
@@ -78,10 +69,7 @@ export async function assertSafeAncestors(
   }
 }
 
-async function assertConflictDestination(
-  workspace: string,
-  commit: string,
-): Promise<void> {
+async function assertConflictDestination(workspace: string, commit: string): Promise<void> {
   const base = path.join(workspace, ".patchworks-rejects");
   const baseState = await pathState(base);
   if (baseState && (baseState.isSymbolicLink() || !baseState.isDirectory())) {
@@ -90,9 +78,7 @@ async function assertConflictDestination(
     );
   }
   if (await pathState(path.join(base, commit))) {
-    throw new Error(
-      `Refusing to overwrite existing conflict artifacts for ${commit}`,
-    );
+    throw new Error(`Refusing to overwrite existing conflict artifacts for ${commit}`);
   }
 }
 
@@ -132,19 +118,13 @@ export async function preparePatchPaths(
     const target = resolveSafePath(workspace, relativePath);
     await assertSafeAncestors(workspace, target);
     const targetState = await pathState(target);
-    const tracked = await gitRunner([
-      "--literal-pathspecs",
-      "ls-files",
-      "-z",
-      "--",
-      relativePath,
-    ]);
+    const tracked = await gitRunner(["--literal-pathspecs", "ls-files", "-z", "--", relativePath]);
     const trackedPaths = new Set(tracked.stdout.split("\0").filter(Boolean));
     const wasTracked = trackedPaths.has(relativePath);
     const replacesDirectory =
       !wasTracked &&
       targetState?.isDirectory() &&
-      await directoryContainsOnlyPatchedFiles(workspace, relativePath, trackedPaths, paths);
+      (await directoryContainsOnlyPatchedFiles(workspace, relativePath, trackedPaths, paths));
     if (!wasTracked && targetState && !replacesDirectory) {
       throw new Error(
         `Template path ${relativePath} already exists as an ignored or untracked file. Patchworks will not overwrite it.`,
@@ -214,7 +194,7 @@ async function unstageForReview(
       "--quiet",
       "HEAD",
       "--",
-      ...ordinaryPaths.slice(index, index + 200).map(({ path }) => path),
+      ...ordinaryPaths.slice(index, index + 200).map(({ path: relativePath }) => relativePath),
     ]);
   }
   // Adding a replacement with intent-to-add would stage the removed children.
@@ -222,7 +202,7 @@ async function unstageForReview(
     workspace,
     ordinaryPaths
       .filter(({ wasTracked, replacesDirectory }) => !wasTracked && !replacesDirectory)
-      .map(({ path }) => path),
+      .map(({ path: relativePath }) => relativePath),
     gitRunner,
   );
 }
@@ -267,12 +247,7 @@ async function createConflictArtifacts(
 
     const destination = resolveSafePath(
       workspace,
-      path.join(
-        ".patchworks-rejects",
-        commit,
-        "files",
-        `${prepared.path}.rej`,
-      ),
+      path.join(".patchworks-rejects", commit, "files", `${prepared.path}.rej`),
     );
     await assertSafeAncestors(workspace, destination);
     const parent = path.dirname(destination);
@@ -312,10 +287,9 @@ export async function applyPatch(
     );
   }
   const commonArguments = ["--binary", "--whitespace=nowarn", patchFile];
-  const check = await gitRunner(
-    ["apply", "--check", "--index", ...commonArguments],
-    { allowFailure: true },
-  );
+  const check = await gitRunner(["apply", "--check", "--index", ...commonArguments], {
+    allowFailure: true,
+  });
 
   if (check.code === 0) {
     if (recovery) recovery.mode = "index";
@@ -342,7 +316,7 @@ export async function applyPatch(
       rejectArtifacts: [],
       stagedPaths: preparedPaths
         .filter(({ isGitlink }) => isGitlink)
-        .map(({ path }) => path),
+        .map(({ path: relativePath }) => relativePath),
     };
   }
 
@@ -366,15 +340,14 @@ export async function applyPatch(
     );
   }
   if (recovery) recovery.mode = "reject";
-  const result = await gitRunner(
-    ["apply", "--reject", ...commonArguments],
-    { allowFailure: true },
-  );
+  const result = await gitRunner(["apply", "--reject", ...commonArguments], { allowFailure: true });
   const hasGitlink = preparedPaths.some(({ isGitlink }) => isGitlink);
   if (result.code === 0 && !hasGitlink) {
     await markNewFilesForReview(
       workspace,
-      preparedPaths.filter(({ wasTracked }) => !wasTracked).map(({ path }) => path),
+      preparedPaths
+        .filter(({ wasTracked }) => !wasTracked)
+        .map(({ path: relativePath }) => relativePath),
       gitRunner,
     );
     return {
@@ -397,15 +370,13 @@ export async function applyPatch(
     [
       ...preparedPaths
         .filter(({ wasTracked }) => !wasTracked)
-        .map(({ path }) => path),
+        .map(({ path: relativePath }) => relativePath),
       artifacts.fullPatch,
       ...artifacts.rejectArtifacts,
     ],
     gitRunner,
   );
-  const diagnostic = [result.stderr.trim(), result.stdout.trim()]
-    .filter(Boolean)
-    .join("\n");
+  const diagnostic = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n");
 
   return {
     alreadyApplied: false,

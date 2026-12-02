@@ -1,0 +1,17 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignoreDependencies": ["@arethetypeswrong/cli"],
+  "workspaces": {
+    ".": {
+      "entry": ["action/entrypoint.mjs", "action/**/*.test.{mjs,ts}"],
+      "project": ["action/**/*.{mjs,ts}", "tooling/**/*.ts"]
+    },
+    "packages/patchworks": {
+      "entry": ["test/**/*.test.ts"]
+    },
+    "docs": {
+      "next": false,
+      "entry": ["next.config.mjs", "src/app/**/{layout,page,route}.{ts,tsx}", "src/mdx-components.tsx"]
+    }
+  }
+}

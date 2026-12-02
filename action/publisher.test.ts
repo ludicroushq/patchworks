@@ -1,0 +1,315 @@
+import { execFileSync, spawnSync, type SpawnSyncOptions } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { publishUpdate } from "./publisher.mjs";
+
+const origin = "https://github.test/owner/repo.git";
+const repository = "owner/repo";
+const branch = "patchworks/update";
+const base = "release/stable";
+const branchRef = `refs/heads/${branch}`;
+const baseRef = `refs/heads/${base}`;
+const token = "fixture-github-token";
+const pullUrl = "https://github.test/owner/repo/pull/7";
+const directories: string[] = [];
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) {
+    rmSync(directory, { force: true, recursive: true });
+  }
+});
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trimEnd();
+}
+
+function repo(directory: string, initialBranch = base) {
+  git(directory, "init", "--initial-branch", initialBranch);
+  git(directory, "config", "user.name", "Fixture");
+  git(directory, "config", "user.email", "fixture@example.test");
+  git(directory, "config", "commit.gpgsign", "false");
+}
+
+function urlOf(input: Parameters<typeof fetch>[0]) {
+  if (input instanceof URL) return input;
+  return new URL(typeof input === "string" ? input : input.url);
+}
+
+function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), "patchworks-publish-test-"));
+  directories.push(directory);
+  const workspace = mkdtempSync(join(directory, "checkout-"));
+  const remote = mkdtempSync(join(directory, "remote-"));
+  repo(workspace);
+  git(remote, "init", "--bare");
+  writeFileSync(join(workspace, "tracked.txt"), "base\n");
+  writeFileSync(join(workspace, ".gitignore"), "*.rej\n");
+  git(workspace, "add", "-A");
+  git(workspace, "commit", "-m", "Base");
+  git(workspace, "push", remote, `HEAD:${baseRef}`);
+  git(workspace, "remote", "add", "origin", origin);
+  const baseSha = git(workspace, "rev-parse", "HEAD");
+  writeFileSync(join(workspace, "tracked.txt"), "update\n");
+  const transport: { args: readonly string[]; env: NodeJS.ProcessEnv | undefined }[] = [];
+  const beforePush = vi.fn<() => void>();
+  const afterPush = vi.fn<() => void>();
+  const spawn = ((program: string, args: readonly string[], options: SpawnSyncOptions) => {
+    if (!args.includes(origin)) return spawnSync(program, args, options);
+    transport.push({ args, env: options.env });
+    const isPush = args[0] === "push";
+    if (isPush) beforePush();
+    const result = spawnSync(
+      program,
+      args.map((arg) => (arg === origin ? remote : arg)),
+      options,
+    );
+    if (isPush && result.status === 0) afterPush();
+    return result;
+  }) as typeof spawnSync;
+
+  function pull() {
+    return {
+      state: "open",
+      head: {
+        ref: branch,
+        sha: git(remote, "rev-parse", branchRef),
+        repo: { full_name: repository },
+      },
+      base: { ref: base, repo: { full_name: repository } },
+      html_url: pullUrl,
+      number: 7,
+    };
+  }
+
+  const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+    return init?.method === "POST" ? Response.json(pull(), { status: 201 }) : Response.json([]);
+  });
+
+  const options = {
+    apiUrl: "https://api.github.test",
+    author: "Template Author <author@example.test>",
+    base,
+    body: "Update summary\n\n## Rejects\n\n- `ignored.rej`",
+    branch,
+    commitMessage: "Update template\n\nDetails.",
+    committer: "Actions Committer <committer@example.test>",
+    expectedBranch: "absent",
+    fetchImpl,
+    rejectFiles: [],
+    repository,
+    serverUrl: "https://github.test",
+    spawn,
+    title: "Update template",
+    token,
+    workspace,
+  };
+  const pushRef = (ref: string) => {
+    git(workspace, "push", remote, `HEAD:${ref}`);
+  };
+
+  return {
+    afterPush,
+    baseSha,
+    beforePush,
+    fetchImpl,
+    options,
+    pull,
+    pushRef,
+    remote,
+    transport,
+    workspace,
+  };
+}
+
+describe("Patchworks publisher", () => {
+  it("publishes the prepared tree, retaining staged gitlinks and including ignored reject artifacts", async () => {
+    const { baseSha, fetchImpl, options, remote, transport, workspace } = fixture();
+    const submodule = mkdtempSync(join(workspace, "submodule-"));
+    repo(submodule);
+    git(submodule, "commit", "--allow-empty", "-m", "Old");
+    const oldPointer = git(submodule, "rev-parse", "HEAD");
+    git(submodule, "commit", "--allow-empty", "-m", "New");
+    const newPointer = git(submodule, "rev-parse", "HEAD");
+    git(submodule, "checkout", "--detach", oldPointer);
+    const gitlink = submodule.slice(workspace.length + 1);
+    git(workspace, "update-index", "--add", "--cacheinfo", `160000,${newPointer},${gitlink}`);
+    writeFileSync(join(workspace, "new\nfile.txt"), "new content\n");
+    writeFileSync(join(workspace, "ignored.rej"), "reject content\n");
+    const status = git(workspace, "status", "--porcelain");
+
+    await expect(publishUpdate({ ...options, rejectFiles: ["ignored.rej"] })).resolves.toEqual({
+      "pull-request-number": 7,
+      "pull-request-operation": "created",
+      "pull-request-url": pullUrl,
+    });
+
+    expect(git(workspace, "status", "--porcelain")).toBe(status);
+    expect(git(workspace, "rev-parse", "HEAD")).toBe(baseSha);
+    expect(git(remote, "rev-parse", `${branchRef}^`)).toBe(baseSha);
+    expect(git(remote, "rev-parse", `${branchRef}:${gitlink}`)).toBe(newPointer);
+    expect(git(remote, "show", `${branchRef}:new\nfile.txt`)).toBe("new content");
+    expect(git(remote, "show", `${branchRef}:ignored.rej`)).toBe("reject content");
+    expect(git(remote, "show", `${branchRef}:tracked.txt`)).toBe("update");
+    expect(git(remote, "log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", branchRef)).toBe(
+      `Template Author <author@example.test>\nActions Committer <committer@example.test>\n${options.commitMessage}`,
+    );
+    expect(transport[1]?.args).toEqual([
+      "push",
+      "--no-follow-tags",
+      `--force-with-lease=${branchRef}:`,
+      origin,
+      `${git(remote, "rev-parse", branchRef)}:${branchRef}`,
+    ]);
+    expect(transport[1]?.env).toMatchObject({
+      GIT_CONFIG_KEY_0: `http.${origin}.extraheader`,
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+      GIT_CONFIG_KEY_1: "http.followRedirects",
+      GIT_CONFIG_VALUE_1: "false",
+    });
+    const post = fetchImpl.mock.calls[1];
+    expect(post && urlOf(post[0]).href).toBe("https://api.github.test/repos/owner/repo/pulls");
+    expect(post?.[1]).toMatchObject({
+      method: "POST",
+      body: JSON.stringify({ head: branch, base, title: options.title, body: options.body }),
+    });
+  });
+
+  it("replaces a retained update branch using the exact preflight SHA", async () => {
+    const { baseSha, options, pushRef, transport, workspace } = fixture();
+    git(workspace, "commit", "--allow-empty", "-m", "Retained update");
+    const retainedSha = git(workspace, "rev-parse", "HEAD");
+    pushRef(branchRef);
+    git(workspace, "reset", "--mixed", baseSha);
+
+    await publishUpdate({ ...options, expectedBranch: retainedSha });
+
+    expect(transport[1]?.args).toContain(`--force-with-lease=${branchRef}:${retainedSha}`);
+  });
+
+  it.each(["created", "advanced", "deleted"] as const)(
+    "preserves a branch %s between the last open-PR read and the push",
+    async (change) => {
+      const { baseSha, beforePush, fetchImpl, options, pushRef, remote, workspace } = fixture();
+      if (change !== "created") pushRef(branchRef);
+      const expectedBranch = change === "created" ? "absent" : baseSha;
+      beforePush.mockImplementation(() => {
+        if (change === "deleted") git(remote, "update-ref", "-d", branchRef);
+        else if (change === "created") pushRef(branchRef);
+        else {
+          git(workspace, "commit", "-am", "Concurrent update");
+          pushRef(branchRef);
+        }
+      });
+
+      await expect(publishUpdate({ ...options, expectedBranch })).rejects.toThrow("stale info");
+      const remaining = git(remote, "for-each-ref", "--format=%(objectname)", branchRef);
+      expect(remaining).toBe(change === "deleted" ? "" : git(workspace, "rev-parse", "HEAD"));
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("stops before the push when the base ref changed after checkout", async () => {
+    const { fetchImpl, options, remote, transport } = fixture();
+    git(remote, "update-ref", "-d", baseRef);
+
+    await expect(publishUpdate(options)).rejects.toThrow("changed since checkout");
+
+    expect(transport.map(({ args }) => args[0])).toEqual(["ls-remote"]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("leaves the newly pushed branch for review if the base changes during publication", async () => {
+    const { afterPush, fetchImpl, options, remote } = fixture();
+    afterPush.mockImplementation(() => {
+      git(remote, "update-ref", "-d", baseRef);
+    });
+
+    await expect(publishUpdate(options)).rejects.toThrow(
+      /Pushed [0-9a-f]{40}.*remote base or update branch changed/,
+    );
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(git(remote, "rev-parse", branchRef)).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("does not push if an open PR appears after the separate composite guard", async () => {
+    const { fetchImpl, options, transport } = fixture();
+    fetchImpl.mockResolvedValueOnce(Response.json([{ html_url: pullUrl }]));
+
+    await expect(publishUpdate(options)).rejects.toThrow("open Patchworks pull request appeared");
+
+    expect(transport.map(({ args }) => args[0])).toEqual(["ls-remote"]);
+  });
+
+  it("refuses a checkout from a different repository before any authenticated Git command", async () => {
+    const { fetchImpl, options, transport, workspace } = fixture();
+    git(workspace, "remote", "set-url", "origin", "https://github.test/owner/other.git");
+
+    await expect(publishUpdate(options)).rejects.toThrow(
+      "HTTPS URL of the current GitHub repository",
+    );
+
+    expect(transport).toEqual([]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("returns the existing PR when only the creation acknowledgement was lost", async () => {
+    const { fetchImpl, options, pull } = fixture();
+    fetchImpl.mockImplementation(async (input, init) => {
+      if (init?.method === "POST") throw new TypeError("connection closed");
+      const url = urlOf(input);
+      if (!url.searchParams.has("base")) return Response.json([]);
+      expect(url.searchParams.get("base")).toBe(base);
+      expect(url.searchParams.get("head")).toBe(`owner:${branch}`);
+      return Response.json([pull()]);
+    });
+
+    await expect(publishUpdate(options)).resolves.toMatchObject({ "pull-request-url": pullUrl });
+
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual([
+      "GET",
+      "POST",
+      "GET",
+    ]);
+  });
+
+  it("leaves the branch and reports recovery steps when the follow-up PR points to another commit", async () => {
+    const { baseSha, fetchImpl, options, pull, remote } = fixture();
+    fetchImpl.mockImplementation(async (input, init) => {
+      if (init?.method === "POST")
+        return Response.json({ message: "Unavailable" }, { status: 503 });
+      if (!urlOf(input).searchParams.has("base")) return Response.json([]);
+      const different = pull();
+      different.head.sha = baseSha;
+      return Response.json([different]);
+    });
+
+    const result = publishUpdate(options);
+    await expect(result).rejects.toThrow(
+      "review the branch before opening a pull request manually",
+    );
+    const pushed = git(remote, "rev-parse", branchRef);
+    await expect(result).rejects.toThrow(`Pushed ${pushed} to ${branch}`);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual([
+      "GET",
+      "POST",
+      "GET",
+    ]);
+  });
+
+  it("does not publish or use GitHub credentials for an unchanged prepared tree", async () => {
+    const { fetchImpl, options, transport, workspace } = fixture();
+    git(workspace, "restore", "tracked.txt");
+
+    await expect(publishUpdate(options)).resolves.toEqual({ "pull-request-operation": "none" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(transport).toEqual([]);
+  });
+});
