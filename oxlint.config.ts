@@ -27,7 +27,10 @@ export default defineConfig({
     "eslint/no-shadow": "error",
     "eslint/no-warning-comments": [
       "error",
-      { terms: ["eslint-disable", "oxlint-disable", "@ts-ignore", "@ts-nocheck"], location: "anywhere" },
+      {
+        terms: ["eslint-disable", "oxlint-disable", "@ts-ignore", "@ts-nocheck"],
+        location: "anywhere",
+      },
     ],
     "import/consistent-type-specifier-style": ["error", "prefer-top-level"],
     "import/no-cycle": "error",
