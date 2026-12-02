@@ -46,16 +46,24 @@ function isStringRecord(value: unknown): value is Record<string, string> {
 }
 
 function isPackageManifest(value: unknown): value is PackageJson {
+  if (!isObject(value)) return false;
+  const {
+    name,
+    version,
+    private: isPrivate,
+    bin,
+    dependencies,
+    main: mainEntry,
+    module,
+    types,
+  } = value;
   return (
-    isObject(value) &&
-    typeof value.name === "string" &&
-    typeof value.version === "string" &&
-    (value.private === undefined || typeof value.private === "boolean") &&
-    (value.bin === undefined || isStringRecord(value.bin)) &&
-    (value.dependencies === undefined || isStringRecord(value.dependencies)) &&
-    [value.main, value.module, value.types].every(
-      (entry) => entry === undefined || typeof entry === "string",
-    )
+    typeof name === "string" &&
+    typeof version === "string" &&
+    (isPrivate === undefined || typeof isPrivate === "boolean") &&
+    (bin === undefined || isStringRecord(bin)) &&
+    (dependencies === undefined || isStringRecord(dependencies)) &&
+    [mainEntry, module, types].every((entry) => entry === undefined || typeof entry === "string")
   );
 }
 
@@ -66,21 +74,22 @@ function parseManifest(text: string, label: string): PackageJson {
 }
 
 function isPackResult(value: unknown): value is PackResult {
+  if (!isObject(value)) return false;
+  const { filename, name, version, files } = value;
   return (
-    isObject(value) &&
-    typeof value.filename === "string" &&
-    basename(value.filename) === value.filename &&
-    typeof value.name === "string" &&
-    typeof value.version === "string" &&
-    Array.isArray(value.files) &&
-    value.files.every((file: unknown) => isObject(file) && typeof file.path === "string")
+    typeof filename === "string" &&
+    basename(filename) === filename &&
+    typeof name === "string" &&
+    typeof version === "string" &&
+    Array.isArray(files) &&
+    files.every((file: unknown) => isObject(file) && typeof file["path"] === "string")
   );
 }
 
 async function verifyReport(file: string, status: string, commit: string): Promise<void> {
   const report: unknown = JSON.parse(await readFile(file, "utf8"));
   invariant(
-    isObject(report) && report.status === status && report.nextCommit === commit,
+    isObject(report) && report["status"] === status && report["nextCommit"] === commit,
     `Packed CLI did not report ${status} at ${commit}`,
   );
 }
@@ -135,7 +144,7 @@ function validateSourceManifest(manifest: PackageJson) {
     !JSON.stringify(manifest).includes('"workspace:'),
     `${manifest.name} contains a workspace dependency that npm would publish verbatim`,
   );
-  invariant(manifest.bin?.patchworks, `${manifest.name} must publish the patchworks binary`);
+  invariant(manifest.bin?.["patchworks"], `${manifest.name} must publish the patchworks binary`);
 }
 
 async function packPackage(packageInfo: PublishedPackage, tarballDirectory: string) {
@@ -320,7 +329,7 @@ async function verifyConsumer(
 
 async function main() {
   const temporaryRoot = await mkdtemp(join(tmpdir(), "patchworks-package-"));
-  const keepTemporaryFiles = process.env.KEEP_PACKAGE_SMOKE_TEMP === "1";
+  const keepTemporaryFiles = process.env["KEEP_PACKAGE_SMOKE_TEMP"] === "1";
 
   try {
     const packages = await discoverPackages();

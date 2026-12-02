@@ -129,6 +129,27 @@ function fixture() {
 }
 
 describe("Patchworks publisher", () => {
+  it("preserves a staged gitlink deletion even when the submodule checkout remains", async () => {
+    const { options, pushRef, remote, workspace } = fixture();
+    const submodule = mkdtempSync(join(workspace, "removed-"));
+    repo(submodule);
+    writeFileSync(join(submodule, "dependency.txt"), "dependency content\n");
+    git(submodule, "add", "dependency.txt");
+    git(submodule, "commit", "-m", "Dependency");
+    const gitlink = submodule.slice(workspace.length + 1);
+    git(workspace, "add", "--", gitlink);
+    git(workspace, "commit", "-m", "Add gitlink");
+    pushRef(baseRef);
+    git(workspace, "update-index", "--force-remove", "--", gitlink);
+
+    await expect(publishUpdate(options)).resolves.toMatchObject({
+      "pull-request-operation": "created",
+    });
+
+    expect(git(remote, "ls-tree", branchRef, "--", gitlink)).toBe("");
+    expect(git(submodule, "show", "HEAD:dependency.txt")).toBe("dependency content");
+  });
+
   it("publishes the prepared tree, retaining staged gitlinks and including ignored reject artifacts", async () => {
     const { baseSha, fetchImpl, options, remote, transport, workspace } = fixture();
     const submodule = mkdtempSync(join(workspace, "submodule-"));

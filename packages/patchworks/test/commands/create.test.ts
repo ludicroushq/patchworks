@@ -92,11 +92,11 @@ function isolatedLocalGitEnvironment(configPath: string): NodeJS.ProcessEnv {
       delete env[key];
     }
   }
-  delete env.GITHUB_ACTIONS;
-  delete env.GITHUB_ACTOR;
-  delete env.GITHUB_ACTOR_ID;
-  env.HOME = path.dirname(configPath);
-  env.XDG_CONFIG_HOME = path.dirname(configPath);
+  delete env["GITHUB_ACTIONS"];
+  delete env["GITHUB_ACTOR"];
+  delete env["GITHUB_ACTOR_ID"];
+  env["HOME"] = path.dirname(configPath);
+  env["XDG_CONFIG_HOME"] = path.dirname(configPath);
   return env;
 }
 
@@ -136,13 +136,13 @@ describe("createPatchworksCommitEnv", () => {
     expect(commitEnv).not.toHaveProperty("PAGER");
     expect(commitEnv).not.toHaveProperty("PREFIX");
     expect(commitEnv).not.toHaveProperty("SSH_ASKPASS");
-    expect(commitEnv.PATH).toBe("/usr/bin");
-    expect(commitEnv.HOME).toBe("/Users/test");
-    expect(commitEnv.GITHUB_TOKEN).toBe("token");
-    expect(commitEnv.GIT_AUTHOR_NAME).toBe("octocat");
-    expect(commitEnv.GIT_AUTHOR_EMAIL).toBe("1234567+octocat@users.noreply.github.com");
-    expect(commitEnv.GIT_COMMITTER_NAME).toBe("octocat");
-    expect(commitEnv.GIT_COMMITTER_EMAIL).toBe("1234567+octocat@users.noreply.github.com");
+    expect(commitEnv["PATH"]).toBe("/usr/bin");
+    expect(commitEnv["HOME"]).toBe("/Users/test");
+    expect(commitEnv["GITHUB_TOKEN"]).toBe("token");
+    expect(commitEnv["GIT_AUTHOR_NAME"]).toBe("octocat");
+    expect(commitEnv["GIT_AUTHOR_EMAIL"]).toBe("1234567+octocat@users.noreply.github.com");
+    expect(commitEnv["GIT_COMMITTER_NAME"]).toBe("octocat");
+    expect(commitEnv["GIT_COMMITTER_EMAIL"]).toBe("1234567+octocat@users.noreply.github.com");
   });
 
   it("uses the username noreply form only when GitHub omits the actor ID", async () => {
@@ -151,7 +151,7 @@ describe("createPatchworksCommitEnv", () => {
       GITHUB_ACTOR: "github-actions[bot]",
     });
 
-    expect(commitEnv.GIT_AUTHOR_EMAIL).toBe("github-actions[bot]@users.noreply.github.com");
+    expect(commitEnv["GIT_AUTHOR_EMAIL"]).toBe("github-actions[bot]@users.noreply.github.com");
   });
 
   it("rejects missing actors and malformed actor IDs in GitHub Actions", async () => {
@@ -186,8 +186,8 @@ describe("createPatchworksCommitEnv", () => {
         directory,
         isolatedLocalGitEnvironment(configuredPath),
       );
-      expect(configured.GIT_AUTHOR_NAME).toBe("Local Creator");
-      expect(configured.GIT_AUTHOR_EMAIL).toBe("creator@example.com");
+      expect(configured["GIT_AUTHOR_NAME"]).toBe("Local Creator");
+      expect(configured["GIT_AUTHOR_EMAIL"]).toBe("creator@example.com");
 
       await writeFile(configuredPath, "");
       await expect(
@@ -215,8 +215,8 @@ describe("createPatchworksCommitEnv", () => {
         repository,
         isolatedLocalGitEnvironment(configPath),
       );
-      expect(commitEnv.GIT_AUTHOR_NAME).toBe("Repository Creator");
-      expect(commitEnv.GIT_AUTHOR_EMAIL).toBe("repository@example.com");
+      expect(commitEnv["GIT_AUTHOR_NAME"]).toBe("Repository Creator");
+      expect(commitEnv["GIT_AUTHOR_EMAIL"]).toBe("repository@example.com");
     } finally {
       await rm(directory, { force: true, recursive: true });
     }
@@ -228,15 +228,15 @@ describe("createPatchworksCommitEnv", () => {
       const configPath = path.join(directory, ".gitconfig");
       await writeFile(configPath, "[user]\n\tname = Safe Creator\n\temail = safe@example.com\n");
       const env = isolatedLocalGitEnvironment(configPath);
-      env.GIT_CONFIG_COUNT = "2";
-      env.GIT_CONFIG_KEY_0 = "user.name";
-      env.GIT_CONFIG_VALUE_0 = "Spoofed Creator";
-      env.GIT_CONFIG_KEY_1 = "user.email";
-      env.GIT_CONFIG_VALUE_1 = "spoofed@example.com";
+      env["GIT_CONFIG_COUNT"] = "2";
+      env["GIT_CONFIG_KEY_0"] = "user.name";
+      env["GIT_CONFIG_VALUE_0"] = "Spoofed Creator";
+      env["GIT_CONFIG_KEY_1"] = "user.email";
+      env["GIT_CONFIG_VALUE_1"] = "spoofed@example.com";
 
       const commitEnv = await createPatchworksCommitEnv(directory, env);
-      expect(commitEnv.GIT_AUTHOR_NAME).toBe("Safe Creator");
-      expect(commitEnv.GIT_AUTHOR_EMAIL).toBe("safe@example.com");
+      expect(commitEnv["GIT_AUTHOR_NAME"]).toBe("Safe Creator");
+      expect(commitEnv["GIT_AUTHOR_EMAIL"]).toBe("safe@example.com");
 
       await writeFile(
         configPath,

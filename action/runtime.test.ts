@@ -872,11 +872,11 @@ describe("CLI package resolution and execution", () => {
     expect(command).toBe("npm");
     expect(args).toContain("--package=https://pkg.pr.new/o/r@abc?token=$NOT_SHELL");
     expect(args).toContain("--registry=https://registry.npmjs.org/");
-    expect(env.GIT_CONFIG_VALUE_0).toContain("basic ");
-    expect(env.npm_config_registry).toBe("https://registry.npmjs.org/");
+    expect(env["GIT_CONFIG_VALUE_0"]).toContain("basic ");
+    expect(env["npm_config_registry"]).toBe("https://registry.npmjs.org/");
     expect(cwd).not.toBe(directory);
     expect(cwd).toMatch(/patchworks-action-/);
-    expect(env.GITHUB_WORKSPACE).toBe(directory);
+    expect(env["GITHUB_WORKSPACE"]).toBe(directory);
     expect(JSON.stringify(args)).not.toContain("token-value");
   });
 
@@ -884,8 +884,8 @@ describe("CLI package resolution and execution", () => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
     writeConfig(directory, "https://github.com/owner/template.git");
     const { spawn, updateCall } = mockSpawn();
-    const previous = process.env.GIT_CONFIG_COUNT;
-    process.env.GIT_CONFIG_COUNT = "2";
+    const previous = process.env["GIT_CONFIG_COUNT"];
+    process.env["GIT_CONFIG_COUNT"] = "2";
 
     try {
       runUpdate({
@@ -897,21 +897,21 @@ describe("CLI package resolution and execution", () => {
         workspace: directory,
       });
     } finally {
-      if (previous === undefined) delete process.env.GIT_CONFIG_COUNT;
-      else process.env.GIT_CONFIG_COUNT = previous;
+      if (previous === undefined) delete process.env["GIT_CONFIG_COUNT"];
+      else process.env["GIT_CONFIG_COUNT"] = previous;
     }
 
     const { env } = updateCall();
-    expect(env.GIT_CONFIG_COUNT).toBe("3");
-    expect(env.GIT_CONFIG_KEY_2).toBe("http.https://github.com/.extraheader");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("3");
+    expect(env["GIT_CONFIG_KEY_2"]).toBe("http.https://github.com/.extraheader");
   });
 
   it("falls back to the first Git config slot for an invalid inherited count", () => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
     writeConfig(directory, "https://github.com/owner/template.git");
     const { spawn, updateCall } = mockSpawn();
-    const previous = process.env.GIT_CONFIG_COUNT;
-    process.env.GIT_CONFIG_COUNT = "invalid";
+    const previous = process.env["GIT_CONFIG_COUNT"];
+    process.env["GIT_CONFIG_COUNT"] = "invalid";
 
     try {
       runUpdate({
@@ -923,13 +923,13 @@ describe("CLI package resolution and execution", () => {
         workspace: directory,
       });
     } finally {
-      if (previous === undefined) delete process.env.GIT_CONFIG_COUNT;
-      else process.env.GIT_CONFIG_COUNT = previous;
+      if (previous === undefined) delete process.env["GIT_CONFIG_COUNT"];
+      else process.env["GIT_CONFIG_COUNT"] = previous;
     }
 
     const { env } = updateCall();
-    expect(env.GIT_CONFIG_COUNT).toBe("1");
-    expect(env.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("1");
+    expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.com/.extraheader");
   });
 
   it("scopes HTTPS authentication to github.server_url", () => {
@@ -947,9 +947,9 @@ describe("CLI package resolution and execution", () => {
     });
 
     const { env } = updateCall();
-    expect(env.GIT_CONFIG_COUNT).toBe("1");
-    expect(env.GIT_CONFIG_KEY_0).toBe("http.https://github.enterprise.test/.extraheader");
-    expect(env.GIT_CONFIG_VALUE_0).toContain("basic ");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("1");
+    expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.enterprise.test/.extraheader");
+    expect(env["GIT_CONFIG_VALUE_0"]).toContain("basic ");
   });
 
   it.each([
@@ -972,10 +972,10 @@ describe("CLI package resolution and execution", () => {
       });
 
       const { env } = updateCall();
-      expect(env.GIT_CONFIG_COUNT).toBe("2");
-      expect(env.GIT_CONFIG_KEY_0).toBe("http.https://github.enterprise.test/.extraheader");
-      expect(env.GIT_CONFIG_KEY_1).toBe("url.https://github.enterprise.test/.insteadOf");
-      expect(env.GIT_CONFIG_VALUE_1).toBe(rewriteFrom);
+      expect(env["GIT_CONFIG_COUNT"]).toBe("2");
+      expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.enterprise.test/.extraheader");
+      expect(env["GIT_CONFIG_KEY_1"]).toBe("url.https://github.enterprise.test/.insteadOf");
+      expect(env["GIT_CONFIG_VALUE_1"]).toBe(rewriteFrom);
     },
   );
 
@@ -987,10 +987,10 @@ describe("CLI package resolution and execution", () => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
     writeConfig(directory, repository);
     const { spawn, updateCall } = mockSpawn();
-    const previousGithubToken = process.env.GITHUB_TOKEN;
-    const previousPatchworksToken = process.env.PATCHWORKS_TOKEN;
-    process.env.GITHUB_TOKEN = "must-not-leak";
-    process.env.PATCHWORKS_TOKEN = "must-not-leak";
+    const previousGithubToken = process.env["GITHUB_TOKEN"];
+    const previousPatchworksToken = process.env["PATCHWORKS_TOKEN"];
+    process.env["GITHUB_TOKEN"] = "must-not-leak";
+    process.env["PATCHWORKS_TOKEN"] = "must-not-leak";
     try {
       runUpdate({
         actionPath: "/unused",
@@ -1002,10 +1002,10 @@ describe("CLI package resolution and execution", () => {
         workspace: directory,
       });
     } finally {
-      if (previousGithubToken === undefined) delete process.env.GITHUB_TOKEN;
-      else process.env.GITHUB_TOKEN = previousGithubToken;
-      if (previousPatchworksToken === undefined) delete process.env.PATCHWORKS_TOKEN;
-      else process.env.PATCHWORKS_TOKEN = previousPatchworksToken;
+      if (previousGithubToken === undefined) delete process.env["GITHUB_TOKEN"];
+      else process.env["GITHUB_TOKEN"] = previousGithubToken;
+      if (previousPatchworksToken === undefined) delete process.env["PATCHWORKS_TOKEN"];
+      else process.env["PATCHWORKS_TOKEN"] = previousPatchworksToken;
     }
 
     const { env } = updateCall();
@@ -1028,7 +1028,7 @@ describe("CLI package resolution and execution", () => {
     expect(result.resolvedPackage).toBe("patchworks@1.2.3");
     expect(result.reportPath).toMatch(/patchworks-action-.*report\.json$/);
     expect(readFileSync(githubOutput, "utf8")).toContain(`report_path<<`);
-    expect(updateCall().env.npm_config_registry).toBe("https://registry.npmjs.org/");
+    expect(updateCall().env["npm_config_registry"]).toBe("https://registry.npmjs.org/");
   });
 
   it("surfaces package-runner process errors", () => {

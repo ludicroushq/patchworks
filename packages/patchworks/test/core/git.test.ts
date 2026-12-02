@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createGitRunner, formatGitCommand } from "../../src/core/git.js";
+import { runGit } from "../../src/create/git.js";
 import { commitAll, initializeGitRepository } from "../update/helpers.js";
 
 describe("Git process runner", () => {
@@ -11,7 +12,7 @@ describe("Git process runner", () => {
   beforeEach(async () => {
     repository = await mkdtemp(path.join(tmpdir(), "patchworks-git-runner-"));
     await initializeGitRepository(repository);
-    await writeFile(path.join(repository, "file with spaces.txt"), "content\n");
+    await writeFile(path.join(repository, "file with spaces.txt"), "café  \n");
     await commitAll(repository, "initial");
   });
 
@@ -43,11 +44,18 @@ describe("Git process runner", () => {
     );
   });
 
-  it("caps collected output", async () => {
+  it("preserves an update's output and trims trailing whitespace for create", async () => {
+    const args = ["show", "HEAD:file with spaces.txt"];
+    const runner = createGitRunner(repository);
+    await expect(runner(args)).resolves.toEqual({ stdout: "café  \n", stderr: "", code: 0 });
+    await expect(runGit(args, { cwd: repository })).resolves.toBe("café");
+  });
+
+  it("caps collected output by bytes", async () => {
     const runner = createGitRunner(repository);
     await expect(
-      runner(["show", "HEAD:file with spaces.txt"], { maxOutputBytes: 2 }),
-    ).rejects.toThrow("produced more than 2 bytes");
+      runner(["show", "HEAD:file with spaces.txt"], { maxOutputBytes: 7 }),
+    ).rejects.toThrow("produced more than 7 bytes");
   });
 
   it("preserves the Git diagnostic if the process exits before consuming stdin", async () => {

@@ -39,11 +39,11 @@ function isRecordOf<T>(
 }
 
 function isInput(value: unknown): value is Action["inputs"][string] {
-  return isRecord(value) && (!("default" in value) || typeof value.default === "string");
+  return isRecord(value) && (!("default" in value) || typeof value["default"] === "string");
 }
 
 function isOutput(value: unknown): value is Action["outputs"][string] {
-  return isRecord(value) && typeof value.value === "string";
+  return isRecord(value) && typeof value["value"] === "string";
 }
 
 function isScalars(value: unknown): value is Scalars {
@@ -56,12 +56,12 @@ function isScalars(value: unknown): value is Scalars {
 function isStep(value: unknown): value is Step {
   return (
     isRecord(value) &&
-    typeof value.name === "string" &&
+    typeof value["name"] === "string" &&
     ["id", "if", "uses", "run", "shell", "working-directory"].every(
       (key) => !(key in value) || typeof value[key] === "string",
     ) &&
-    (!("with" in value) || isScalars(value.with)) &&
-    (!("env" in value) || isScalars(value.env))
+    (!("with" in value) || isScalars(value["with"])) &&
+    (!("env" in value) || isScalars(value["env"]))
   );
 }
 
@@ -71,10 +71,11 @@ export function parseAction(source: string): Action {
   const { inputs, outputs, runs } = action;
   assert.ok(isRecordOf(inputs, isInput), "Invalid composite Action inputs");
   assert.ok(isRecordOf(outputs, isOutput), "Invalid composite Action outputs");
-  assert.ok(isRecord(runs) && runs.using === "composite", "Expected a composite Action");
-  const { steps } = runs;
+  assert.ok(isRecord(runs), "Expected a composite Action");
+  const { steps, using } = runs;
+  assert.ok(using === "composite", "Expected a composite Action");
   assert.ok(Array.isArray(steps) && steps.every(isStep), "Invalid composite Action steps");
-  return { inputs, outputs, runs: { using: runs.using, steps } };
+  return { inputs, outputs, runs: { using, steps } };
 }
 
 export async function run(command: string[], cwd: string, env: NodeJS.ProcessEnv) {
@@ -105,7 +106,7 @@ export async function createEnvironment(root: string): Promise<NodeJS.ProcessEnv
   await chmod(shim, 0o755);
 
   return {
-    PATH: `${bin}:${process.env.PATH ?? ""}`,
+    PATH: `${bin}:${process.env["PATH"] ?? ""}`,
     HOME: home,
     TMPDIR: temp,
     LANG: "C",
@@ -202,7 +203,7 @@ export async function runComposite(
       actor_id: "42",
       event: { repository: { default_branch: base } },
     },
-    env: { GITHUB_TOKEN: env.GITHUB_TOKEN },
+    env: { GITHUB_TOKEN: env["GITHUB_TOKEN"] },
     steps,
   };
 
@@ -231,18 +232,10 @@ export async function runComposite(
           "false",
           "Checkout fixture saves no credentials",
         );
-        assert.equal(inputs.token, options.token);
-        assert.ok(inputs.ref, "Composite checkout needs a base branch");
-        await git(
-          workspace,
-          env,
-          "clone",
-          "--no-local",
-          "--branch",
-          inputs.ref,
-          options.remote,
-          ".",
-        );
+        const { token, ref } = inputs;
+        assert.equal(token, options.token);
+        assert.ok(ref, "Composite checkout needs a base branch");
+        await git(workspace, env, "clone", "--no-local", "--branch", ref, options.remote, ".");
         await git(workspace, env, "remote", "set-url", "origin", originUrl);
       } else {
         assert.fail(`Unsupported external composite step: ${step.uses}`);

@@ -58,26 +58,25 @@ function assertPatchworksConfig(value: unknown): asserts value is PatchworksConf
     throw new Error(".patchworks.json must contain a JSON object");
   }
 
-  if (typeof value.commit !== "string" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(value.commit)) {
+  const { commit, template, version } = value;
+  if (typeof commit !== "string" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(commit)) {
     throw new Error("commit must be a full 40- or 64-character Git object ID in .patchworks.json");
   }
 
-  if (!isRecord(value.template)) {
+  if (!isRecord(template)) {
     throw new Error("Missing template in patchworks config");
   }
 
-  const repository = value.template.repository;
+  const { repository, branch } = template;
   if (typeof repository !== "string" || repository.length === 0) {
     throw new Error("Missing template.repository in patchworks config");
   }
   validateRepository(repository);
 
-  const branch = value.template.branch;
   if (branch !== undefined && (typeof branch !== "string" || !branch)) {
     throw new Error("template.branch must be a non-empty string when provided");
   }
 
-  const version = value.version;
   if (version !== undefined && typeof version !== "string") {
     throw new Error("version must be a string when provided");
   }

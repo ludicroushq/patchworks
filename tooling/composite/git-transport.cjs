@@ -11,6 +11,9 @@ const {
   PATCHWORKS_FIXTURE_COMPETITOR: competitor,
   PATCHWORKS_FIXTURE_REF: ref,
   PATCHWORKS_FIXTURE_TRANSPORT_LOG: log,
+  PATH,
+  HOME,
+  LANG,
 } = process.env;
 
 if (!git || !origin) throw new Error("Missing fixture Git executable or origin");
@@ -31,9 +34,9 @@ if ((command === "push" || command === "ls-remote") && targetIndex !== -1) {
     // An ordinary push lands after the publisher's reads and before its real leased push.
     const result = spawnSync(git, ["-C", competitor, "push", remote, `HEAD:${ref}`], {
       env: {
-        PATH: env.PATH,
-        HOME: env.HOME,
-        LANG: env.LANG,
+        PATH,
+        HOME,
+        LANG,
         GIT_ALLOW_PROTOCOL: "file",
         GIT_CONFIG_GLOBAL: "/dev/null",
         GIT_CONFIG_NOSYSTEM: "1",

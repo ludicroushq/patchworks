@@ -1,5 +1,4 @@
-import { spawn } from "node:child_process";
-
+import { runGitProcess } from "../core/git.js";
 import { hasControlCharacters } from "./repository-input.js";
 
 const unsafeGitEnvKeys = new Set(["EDITOR", "PAGER", "PREFIX", "SSH_ASKPASS"]);
@@ -30,47 +29,26 @@ class GitCommandError extends Error {
 }
 
 export async function runGit(args: string[], options: GitOptions): Promise<string> {
-  return await new Promise((resolve, reject) => {
-    const child = spawn("git", args, {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    child.once("error", reject);
-    child.once("close", (code) => {
-      if (code === 0) {
-        resolve(stdout.trimEnd());
-        return;
-      }
-      reject(new GitCommandError(args, code, stderr));
-    });
-  });
+  const { stdout, stderr, code } = await runGitProcess(args, { ...options, stdin: "ignore" });
+  if (code !== 0) {
+    throw new GitCommandError(args, code, stderr);
+  }
+  return stdout.trimEnd();
 }
 
 function githubActionsIdentity(env: NodeJS.ProcessEnv): GitIdentity | undefined {
-  if (env.GITHUB_ACTIONS !== "true") {
+  if (env["GITHUB_ACTIONS"] !== "true") {
     return undefined;
   }
 
-  const actor = env.GITHUB_ACTOR;
+  const actor = env["GITHUB_ACTOR"];
   if (!actor || !/^[A-Za-z0-9-]+(?:\[bot\])?$/.test(actor)) {
     throw new Error(
       "GITHUB_ACTOR is missing or invalid; Patchworks cannot create attributed commits in GitHub Actions.",
     );
   }
 
-  const actorId = env.GITHUB_ACTOR_ID;
+  const actorId = env["GITHUB_ACTOR_ID"];
   if (actorId !== undefined && !/^\d+$/.test(actorId)) {
     throw new Error(
       "GITHUB_ACTOR_ID must be numeric when provided; Patchworks will not create a misleading noreply identity.",

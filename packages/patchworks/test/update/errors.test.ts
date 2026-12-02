@@ -207,7 +207,7 @@ describe("history and transactional safety", () => {
     const observed: { commit?: string; tracked?: string; added?: string } = {};
     const gitRunner: GitRunner = async (args, options) => {
       if (args[0] === "diff" && args.includes("HEAD")) {
-        observed.commit = JSON.parse(await readFile(configPath, "utf8")).commit;
+        observed.commit = parsePatchworksConfig(await readFile(configPath, "utf8")).commit;
         observed.tracked = await readFile(path.join(project, "hello.txt"), "utf8");
         observed.added = await readFile(path.join(project, "added", "new[1].txt"), "utf8");
         await writeFile(path.join(project, "added", "new1.txt"), "new untracked work\n");
@@ -262,15 +262,34 @@ describe("history and transactional safety", () => {
       return realGit(args, options);
     };
 
-    await expect(runPatchworksUpdate({ workspace: project, gitRunner })).rejects.toMatchObject({
-      cause: failure,
-      message: expect.stringMatching(
-        /injected template history failure[\s\S]*injected ref cleanup failure/,
-      ),
-    });
+    const update = runPatchworksUpdate({ workspace: project, gitRunner });
+    await expect(update).rejects.toHaveProperty("cause", failure);
+    await expect(update).rejects.toThrow(
+      /injected template history failure[\s\S]*injected ref cleanup failure/,
+    );
     await expect(runPatchworksUpdate({ workspace: project })).resolves.toMatchObject({
       status: "up-to-date",
     });
+  });
+
+  it("reports a null replacement lock and leaves it in place", async () => {
+    const { project } = await fixture();
+    const lockPath = path.join(project, ".git", "patchworks.lock");
+    const realGit = createGitRunner(project);
+    const gitRunner: GitRunner = async (args, options) => {
+      if (args[0] === "update-ref" && args[1] === "-d") {
+        await writeFile(lockPath, "null\n");
+      }
+      return realGit(args, options);
+    };
+
+    const result = await runPatchworksUpdate({ workspace: project, gitRunner });
+    expect(result.status).toBe("up-to-date");
+    expect(result.warnings).toEqual([
+      `Release the update lock: Expected a JSON object in the update lock at ${lockPath}, found null`,
+    ]);
+    expect(await readFile(lockPath, "utf8")).toBe("null\n");
+    expect(await git(project, "for-each-ref", "refs/patchworks")).toBe("");
   });
 
   it("removes only the conflict artifacts it generated after a later failure", async () => {
@@ -321,10 +340,9 @@ describe("history and transactional safety", () => {
       return realGit(args, options);
     };
 
-    await expect(runPatchworksUpdate({ workspace: project, gitRunner })).rejects.toMatchObject({
-      cause: failure,
-      message: expect.stringContaining("unsafe path added"),
-    });
+    const update = runPatchworksUpdate({ workspace: project, gitRunner });
+    await expect(update).rejects.toHaveProperty("cause", failure);
+    await expect(update).rejects.toThrow("unsafe path added");
     expect(await readFile(path.join(outside, "file.txt"), "utf8")).toBe("keep this file\n");
     expect(await git(project, "diff", "--name-only", "HEAD")).toBe("");
     await expect(access(path.join(project, ".git", "patchworks.lock"))).rejects.toThrow("ENOENT");
@@ -395,7 +413,9 @@ describe("history and transactional safety", () => {
       "downstream edit\n",
     );
     expect(
-      JSON.parse(await readFile(path.join(repositories.project, ".patchworks.json"), "utf8")),
+      parsePatchworksConfig(
+        await readFile(path.join(repositories.project, ".patchworks.json"), "utf8"),
+      ),
     ).toMatchObject({ commit: repositories.firstCommit });
     expect(await git(repositories.project, "status", "--porcelain")).toBe("");
   });

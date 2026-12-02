@@ -152,14 +152,15 @@ See the full guides at [patchworks.dev](https://patchworks.dev).
 The CLI and docs are Bun workspaces. Use mise to install the versions pinned for development and CI.
 
 ```bash
-mise trust .mise.toml
+mise trust mise.toml
 mise install
 mise exec -- bun install --frozen-lockfile
 mise exec -- bun run check
 ```
 
 Run `bun run test:package` to build and verify the CLI tarball and Action
-workflow locally.
+workflow locally. CI also runs the packed CLI on Node 18.20.8 to verify the
+package's Node 18 support.
 
 The published CLI lives in `packages/patchworks`, the documentation site lives
 in `docs`, and the root GitHub Action is implemented by `action.yml` and

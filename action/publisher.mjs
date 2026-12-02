@@ -69,15 +69,32 @@ function checkoutUrl(serverUrl, repository, origin) {
 /** @param {string} rawDiff */
 function stagedGitlinks(rawDiff) {
   const records = rawDiff.split("\0");
-  const excluded = [];
+  const gitlinks = [];
+  const removed = [];
+  const directories = new Set();
   for (let index = 0; index < records.length - 1; index += 2) {
     const [oldMode, newMode] = records[index]?.slice(1).split(" ") ?? [];
     const path = records[index + 1];
-    if (path && (oldMode === "160000" || newMode === "160000")) {
-      excluded.push(`:(exclude,literal)${path}`);
+    if (!path || !newMode) continue;
+
+    if (newMode === "160000") gitlinks.push(path);
+    if (newMode === "000000") {
+      if (oldMode === "160000") removed.push(path);
+      continue;
+    }
+
+    for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+      const directory = path.slice(0, slash);
+      if (directories.has(directory)) break;
+      directories.add(directory);
     }
   }
-  return excluded;
+
+  // Do not resurrect a deleted submodule checkout. A replaced gitlink can
+  // have intent-to-add children, which must be included in the published tree.
+  return [...gitlinks, ...removed.filter((path) => !directories.has(path))].map(
+    (path) => `:(exclude,literal)${path}`,
+  );
 }
 
 /** @param {string[]} paths @param {string} workspace */
@@ -141,8 +158,8 @@ export async function publishUpdate(options) {
   const authorIdentity = identity(author, "author");
   const committerIdentity = identity(committer, "committer");
   const env = { ...process.env };
-  delete env.GITHUB_TOKEN;
-  delete env.PATCHWORKS_TOKEN;
+  delete env["GITHUB_TOKEN"];
+  delete env["PATCHWORKS_TOKEN"];
   /** @param {string[]} args */
   const local = (args) => git(workspace, env, spawn, args);
   const baseRef = `refs/heads/${base}`;
@@ -182,6 +199,7 @@ export async function publishUpdate(options) {
         "--raw",
         "--no-renames",
         "--ignore-submodules=none",
+        "--ita-visible-in-index",
         "-z",
         baseSha,
       ]),
@@ -214,13 +232,16 @@ export async function publishUpdate(options) {
     );
 
     // Isolate transport from checkout configuration and inherited Git credential settings.
-    const transportEnv = Object.fromEntries(
-      Object.entries(env).filter(
-        ([key]) => !key.startsWith("GIT_") || key === "GIT_SSL_CAINFO" || key === "GIT_SSL_CAPATH",
+    const transportEnv = {
+      ...Object.fromEntries(
+        Object.entries(env).filter(
+          ([key]) =>
+            !key.startsWith("GIT_") || key === "GIT_SSL_CAINFO" || key === "GIT_SSL_CAPATH",
+        ),
       ),
-    );
-    transportEnv.GIT_CONFIG_NOSYSTEM = "1";
-    transportEnv.GIT_CONFIG_GLOBAL = join(directory, "empty-gitconfig");
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: join(directory, "empty-gitconfig"),
+    };
     git(directory, transportEnv, spawn, [
       "init",
       "--bare",

@@ -16,10 +16,14 @@
   "options": {
     "denyWarnings": true,
     "reportUnusedDisableDirectives": "error",
+    "respectEslintDisableDirectives": false,
     "typeAware": true
   },
   "rules": {
     "eslint/no-shadow": "error",
+    "typescript/no-unsafe-argument": "error",
+    "typescript/no-unsafe-assignment": "error",
+    "typescript/no-unsafe-member-access": "error",
     "typescript/no-unnecessary-type-conversion": "error"
   },
   "overrides": [

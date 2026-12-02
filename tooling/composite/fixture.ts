@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { base, branch, git, repository, run, serverUrl } from "./runner";
 import { isRecord, isStringArray } from "./validation";
@@ -9,9 +9,17 @@ export const pullUrl = `${serverUrl}/${repository}/pull/7`;
 export const workflowFile = ".github/workflows/fixture.yml";
 export const templateSubject = "Update fixture template";
 export const templateBody = "Template commit body for the composite workflow.\n\nSecond paragraph.";
+const gitlink = "item";
 
 type FixtureOptions = {
-  change: "none" | "clean" | "conflict" | "workflow";
+  change:
+    | "none"
+    | "clean"
+    | "conflict"
+    | "workflow"
+    | "gitlink-update"
+    | "gitlink-delete"
+    | "gitlink-replace";
   token: string;
   race?: "absent" | "existing";
   interruptPull?: boolean;
@@ -68,12 +76,45 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
     await git(directory, env, "init", "--initial-branch", base);
   }
 
+  if (options.change.startsWith("gitlink-")) {
+    const dependency = join(root, "dependency");
+    await mkdir(dependency);
+    await git(dependency, env, "init", "--initial-branch", base);
+    await writeFile(join(dependency, "dependency.txt"), "version one\n");
+    const pointer = await commit(dependency, env, "Initial dependency");
+    for (const directory of [template, project]) {
+      await mkdir(join(directory, gitlink));
+      await git(
+        directory,
+        env,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        `160000,${pointer},${gitlink}`,
+      );
+    }
+  }
+
   await writeFile(join(template, "sample.txt"), "version one\n");
   const current = await commit(template, env, "Initial fixture template");
   let next = current;
   if (options.change === "workflow") {
     await mkdir(join(template, ".github", "workflows"), { recursive: true });
     await writeFile(join(template, workflowFile), "name: Fixture workflow\non: [push]\n");
+  } else if (options.change === "gitlink-update") {
+    const dependency = join(root, "dependency");
+    await writeFile(join(dependency, "dependency.txt"), "version two\n");
+    const pointer = await commit(dependency, env, "Updated dependency");
+    await git(template, env, "update-index", "--cacheinfo", `160000,${pointer},${gitlink}`);
+  } else if (options.change === "gitlink-delete" || options.change === "gitlink-replace") {
+    await git(template, env, "update-index", "--force-remove", "--", gitlink);
+    const target = join(template, gitlink);
+    await rm(target, { recursive: true });
+    if (options.change === "gitlink-replace") {
+      await mkdir(join(target, "nested"), { recursive: true });
+      await writeFile(join(target, "child.txt"), "first replacement\n");
+      await writeFile(join(target, "nested", "file\nname.txt"), "second replacement\n");
+    }
   } else if (options.change !== "none") {
     await writeFile(join(template, "sample.txt"), "version two\n");
   }
@@ -188,6 +229,7 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
   return {
     env: fixtureEnv,
     remote,
+    template,
     baseCommit,
     competingCommit,
     current,

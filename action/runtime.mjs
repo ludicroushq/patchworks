@@ -25,13 +25,18 @@ function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/** @param {unknown} value @returns {value is unknown[]} */
+function isArray(value) {
+  return Array.isArray(value);
+}
+
 /** @param {string} body */
 function cleanApiErrorBody(body) {
   try {
-    const parsed = /** @type {unknown} */ (JSON.parse(body));
-    return isObject(parsed) && typeof parsed.message === "string"
-      ? parsed.message
-      : "unknown error";
+    /** @type {unknown} */
+    const parsed = JSON.parse(body);
+    const message = isObject(parsed) ? parsed["message"] : undefined;
+    return typeof message === "string" ? message : "unknown error";
   } catch {
     return "unknown error";
   }
@@ -115,12 +120,10 @@ function newestMergedPullRequest(pulls) {
   let newestTime = Number.NEGATIVE_INFINITY;
 
   for (const pull of pulls) {
-    if (isObject(pull) && pull.merged_at === null) continue;
-    const mergedTime =
-      isObject(pull) && typeof pull.merged_at === "string"
-        ? Date.parse(pull.merged_at)
-        : Number.NaN;
-    const headSha = isObject(pull) && isObject(pull.head) ? pull.head.sha : null;
+    const { merged_at: mergedAt, head } = isObject(pull) ? pull : {};
+    if (mergedAt === null) continue;
+    const mergedTime = typeof mergedAt === "string" ? Date.parse(mergedAt) : Number.NaN;
+    const headSha = isObject(head) ? head["sha"] : null;
     if (!Number.isFinite(mergedTime) || !isCommitSha(headSha)) {
       throw new Error("GitHub returned invalid pull-request history");
     }
@@ -139,7 +142,7 @@ function newestMergedPullRequest(pulls) {
 
 /** @param {unknown} value @returns {string[]} */
 function safeJsonArray(value) {
-  if (!Array.isArray(value)) return [];
+  if (!isArray(value)) return [];
   return value.filter((entry) => typeof entry === "string");
 }
 
@@ -260,11 +263,12 @@ function updateEndpoints(apiUrl, repository, branch) {
 async function readBranchSnapshot(url, token, fetchImpl) {
   try {
     const { data } = await requestJson(url, token, fetchImpl);
-    const sha = isObject(data) && isObject(data.object) ? data.object.sha : null;
+    const object = isObject(data) ? data["object"] : undefined;
+    const sha = isObject(object) ? object["sha"] : null;
     if (!isCommitSha(sha)) throw new Error("GitHub returned invalid metadata for the branch");
     return sha.toLowerCase();
   } catch (error) {
-    if (isObject(error) && error.status === 404) return "absent";
+    if (isObject(error) && error["status"] === 404) return "absent";
     throw error;
   }
 }
@@ -283,7 +287,7 @@ async function latestMergedHead(url, token, fetchImpl) {
     const pageUrl = new URL(url);
     pageUrl.searchParams.set("page", String(page));
     const { data, hasNextPage } = await requestJson(pageUrl, token, fetchImpl);
-    if (!Array.isArray(data)) throw new Error("GitHub returned invalid pull-request history");
+    if (!isArray(data)) throw new Error("GitHub returned invalid pull-request history");
     pulls.push(...data);
     // Probe beyond a full page even if an intermediary stripped the Link header.
     if (!hasNextPage && data.length < HISTORY_PAGE_SIZE) {
@@ -378,13 +382,14 @@ export async function preflight({
     };
   }
 
-  if (!Array.isArray(pulls)) {
+  if (!isArray(pulls)) {
     throw new Error("GitHub returned an invalid pull request response");
   }
 
   if (pulls.length > 0) {
-    const pull = /** @type {unknown} */ (pulls[0]);
-    const url = isObject(pull) && typeof pull.html_url === "string" ? pull.html_url : "";
+    const pull = pulls[0];
+    const htmlUrl = isObject(pull) ? pull["html_url"] : undefined;
+    const url = typeof htmlUrl === "string" ? htmlUrl : "";
     return {
       blocked: false,
       message: url
@@ -483,7 +488,7 @@ export async function ensureNoOpenPull({
 }) {
   const { openPullsUrl } = updateEndpoints(apiUrl, repository, branch);
   const { data: pulls } = await requestJson(openPullsUrl, token, fetchImpl);
-  if (!Array.isArray(pulls)) {
+  if (!isArray(pulls)) {
     throw new Error("GitHub returned an invalid pull request response");
   }
   if (pulls.length > 0) {
@@ -495,13 +500,10 @@ export async function ensureNoOpenPull({
 
 /** @param {unknown} value @param {string} repository @param {string} ref */
 function matchesPullRef(value, repository, ref) {
-  return (
-    isObject(value) &&
-    value.ref === ref &&
-    isObject(value.repo) &&
-    typeof value.repo.full_name === "string" &&
-    value.repo.full_name.toLowerCase() === repository.toLowerCase()
-  );
+  if (!isObject(value) || value["ref"] !== ref) return false;
+  const { repo } = value;
+  const fullName = isObject(repo) ? repo["full_name"] : undefined;
+  return typeof fullName === "string" && fullName.toLowerCase() === repository.toLowerCase();
 }
 
 /**
@@ -509,25 +511,26 @@ function matchesPullRef(value, repository, ref) {
  * @param {{ repository: string, branch: string, base: string, sha: string }} expected
  */
 function publishedPullOutputs(pull, { repository, branch, base, sha }) {
+  if (!isObject(pull)) return null;
+  const { state, head, base: pullBase, html_url: htmlUrl, number } = pull;
   if (
-    !isObject(pull) ||
-    pull.state !== "open" ||
-    !matchesPullRef(pull.head, repository, branch) ||
-    !isObject(pull.head) ||
-    pull.head.sha !== sha ||
-    !matchesPullRef(pull.base, repository, base) ||
-    typeof pull.html_url !== "string" ||
-    !pull.html_url ||
-    typeof pull.number !== "number" ||
-    !Number.isSafeInteger(pull.number) ||
-    pull.number < 1
+    state !== "open" ||
+    !isObject(head) ||
+    !matchesPullRef(head, repository, branch) ||
+    head["sha"] !== sha ||
+    !matchesPullRef(pullBase, repository, base) ||
+    typeof htmlUrl !== "string" ||
+    !htmlUrl ||
+    typeof number !== "number" ||
+    !Number.isSafeInteger(number) ||
+    number < 1
   ) {
     return null;
   }
   return {
-    "pull-request-number": pull.number,
+    "pull-request-number": number,
     "pull-request-operation": "created",
-    "pull-request-url": pull.html_url,
+    "pull-request-url": htmlUrl,
   };
 }
 
@@ -557,7 +560,7 @@ export async function createUpdatePull({
     if (outputs) return outputs;
     throw new Error("GitHub returned unexpected metadata for the created pull request");
   } catch (error) {
-    const status = isObject(error) ? error.status : undefined;
+    const status = isObject(error) ? error["status"] : undefined;
     if (typeof status === "number" && status < 500 && ![408, 409, 422].includes(status)) {
       throw error;
     }
@@ -567,7 +570,7 @@ export async function createUpdatePull({
     try {
       const { data } = await requestJson(openPullsUrl, token, fetchImpl);
       const outputs =
-        Array.isArray(data) && data.length === 1 ? publishedPullOutputs(data[0], expected) : null;
+        isArray(data) && data.length === 1 ? publishedPullOutputs(data[0], expected) : null;
       if (outputs) return outputs;
     } catch (readError) {
       throw new Error(
@@ -592,12 +595,11 @@ function readTemplateRepository(workspace) {
     ) {
       return "";
     }
-    const config = /** @type {unknown} */ (JSON.parse(readFileSync(configPath, "utf8")));
-    return isObject(config) &&
-      isObject(config.template) &&
-      typeof config.template.repository === "string"
-      ? config.template.repository
-      : "";
+    /** @type {unknown} */
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    const template = isObject(config) ? config["template"] : undefined;
+    const repository = isObject(template) ? template["repository"] : undefined;
+    return typeof repository === "string" ? repository : "";
   } catch {
     return "";
   }
@@ -663,7 +665,7 @@ function templateAuthentication(repository, serverUrl, token) {
 
 /** @param {NodeJS.ProcessEnv} env @param {[string, string][]} entries */
 function appendGitConfig(env, entries) {
-  const count = Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10);
+  const count = Number.parseInt(env["GIT_CONFIG_COUNT"] ?? "0", 10);
   const startIndex = Number.isFinite(count) && count >= 0 ? count : 0;
   entries.forEach(([key, value], offset) => {
     const index = startIndex + offset;
@@ -671,7 +673,7 @@ function appendGitConfig(env, entries) {
     env[`GIT_CONFIG_VALUE_${index}`] = value;
   });
   if (entries.length > 0) {
-    env.GIT_CONFIG_COUNT = String(startIndex + entries.length);
+    env["GIT_CONFIG_COUNT"] = String(startIndex + entries.length);
   }
 }
 
@@ -689,18 +691,16 @@ export function resolvePackageSpec(actionPath, requestedSpec) {
   }
 
   const manifestPath = join(actionPath, "packages", "patchworks", "package.json");
-  const manifest = /** @type {unknown} */ (JSON.parse(readFileSync(manifestPath, "utf8")));
-  if (
-    !isObject(manifest) ||
-    manifest.name !== "patchworks" ||
-    typeof manifest.version !== "string"
-  ) {
+  /** @type {unknown} */
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const { name, version } = isObject(manifest) ? manifest : {};
+  if (name !== "patchworks" || typeof version !== "string") {
     throw new Error(`Invalid Patchworks package manifest at ${manifestPath}`);
   }
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(manifest.version)) {
-    throw new Error(`Invalid Patchworks package version: ${manifest.version}`);
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+    throw new Error(`Invalid Patchworks package version: ${version}`);
   }
-  return `patchworks@${manifest.version}`;
+  return `patchworks@${version}`;
 }
 
 /**
@@ -737,8 +737,8 @@ export function runUpdate({
     npm_config_registry: NPM_REGISTRY,
     npm_config_update_notifier: "false",
   };
-  delete env.GITHUB_TOKEN;
-  delete env.PATCHWORKS_TOKEN;
+  delete env["GITHUB_TOKEN"];
+  delete env["PATCHWORKS_TOKEN"];
 
   appendGitConfig(env, templateAuthentication(readTemplateRepository(workspace), serverUrl, token));
 
@@ -886,6 +886,7 @@ export function guardWorkflowChanges({ customToken, workflowFiles }) {
 
 /** @param {string} value */
 export function parseWorkflowFiles(value) {
+  /** @type {unknown} */
   const parsed = JSON.parse(value || "[]");
   return safeJsonArray(parsed);
 }

@@ -30,7 +30,7 @@ const LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const PATCH_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
 
 function initialWorkspace(explicitWorkspace?: string): string {
-  return path.resolve(explicitWorkspace ?? process.env.GITHUB_WORKSPACE ?? process.cwd());
+  return path.resolve(explicitWorkspace ?? process.env["GITHUB_WORKSPACE"] ?? process.cwd());
 }
 
 async function repositoryRoot(
@@ -75,8 +75,7 @@ async function acquireRunLock(
           const contents = await readFile(lockPath, "utf8");
           const parsed: unknown = JSON.parse(contents);
           if (parsed === null) {
-            // Preserve the cleanup diagnostic for a lock replaced with JSON null.
-            throw new TypeError("Cannot read properties of null (reading 'token')");
+            throw new Error(`Expected a JSON object in the update lock at ${lockPath}, found null`);
           }
           if (typeof parsed === "object" && "token" in parsed && parsed.token === token) {
             await unlink(lockPath);

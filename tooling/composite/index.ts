@@ -75,7 +75,7 @@ async function checkPublication(fixture: Fixture, result: Result) {
   );
   const config: unknown = JSON.parse(await show(`${head}:.patchworks.json`));
   assert.ok(isRecord(config), "Expected a Patchworks config object");
-  assert.equal(config.commit, fixture.next);
+  assert.equal(config["commit"], fixture.next);
   return { pull, head };
 }
 
@@ -128,7 +128,7 @@ export async function verifyComposite(
     async (fixture, execute) => {
       const result = await execute();
       succeeded(result);
-      assert.equal(result.outputs.status, "up-to-date");
+      assert.equal(result.outputs["status"], "up-to-date");
       assert.equal(result.outputs["engine-status"], "up-to-date");
       assert.equal(result.outputs["has-changes"], "false");
       assert.equal(result.outputs["next-commit"], fixture.current);
@@ -142,7 +142,7 @@ export async function verifyComposite(
   await scenario("update", { change: "clean", token: defaultToken }, async (fixture, execute) => {
     const result = await execute();
     const { head } = await checkPublication(fixture, result);
-    assert.equal(result.outputs.status, "updates-ready");
+    assert.equal(result.outputs["status"], "updates-ready");
     assert.equal(result.outputs["engine-status"], "updated");
     assert.equal(result.outputs["has-rejects"], "false");
     assert.equal(result.outputs["workflow-changes"], "false");
@@ -155,7 +155,7 @@ export async function verifyComposite(
     const priorTransport = await fixture.readTransport();
     const rerun = await execute("rerun");
     succeeded(rerun);
-    assert.equal(rerun.outputs.status, "pull-request-open");
+    assert.equal(rerun.outputs["status"], "pull-request-open");
     assert.equal(rerun.outputs["pull-request-url"], pullUrl);
     assert.equal(rerun.outputs["has-changes"], "false");
     assert.deepEqual(rerun.executed, ["actions/setup-node", "preflight"]);
@@ -165,13 +165,27 @@ export async function verifyComposite(
     assert.equal(await fixture.readRef(), head);
   });
 
+  for (const change of ["gitlink-update", "gitlink-delete", "gitlink-replace"] as const) {
+    await scenario(change, { change, token: defaultToken }, async (fixture, execute) => {
+      const result = await execute();
+      const { head } = await checkPublication(fixture, result);
+      assert.equal(result.outputs["engine-status"], "updated");
+      const templateTree = await git(fixture.template, fixture.env, "ls-tree", "-rz", fixture.next);
+      const publishedTree = await git(fixture.remote, fixture.env, "ls-tree", "-rz", head);
+      assert.deepEqual(
+        publishedTree.split("\0").filter((entry) => !entry.endsWith("\t.patchworks.json")),
+        templateTree.split("\0"),
+      );
+    });
+  }
+
   await scenario(
     "conflict",
     { change: "conflict", token: customToken },
     async (fixture, execute) => {
       const result = await execute();
       const { pull, head } = await checkPublication(fixture, result);
-      assert.equal(result.outputs.status, "conflicts");
+      assert.equal(result.outputs["status"], "conflicts");
       assert.equal(result.outputs["engine-status"], "conflicts");
       assert.equal(result.outputs["has-rejects"], "true");
       assert.equal(result.outputs["had-conflicts"], "true");
