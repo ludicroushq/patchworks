@@ -1126,7 +1126,14 @@ describe("git status parsing", () => {
     ]);
     expect(calls).toHaveBeenCalledWith(
       "git",
-      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--ignore-submodules=none",
+      ],
       { cwd: "/workspace", encoding: "utf8" },
     );
   });

@@ -170,6 +170,8 @@ export async function runComposite(
   tarball: string,
   options: {
     directory: string;
+    afterUpdateFiles: Record<string, string>;
+    checkoutFiles: Record<string, string>;
     remote: string;
     apiUrl: string;
     token: string;
@@ -237,6 +239,11 @@ export async function runComposite(
         assert.ok(ref, "Composite checkout needs a base branch");
         await git(workspace, env, "clone", "--no-local", "--branch", ref, options.remote, ".");
         await git(workspace, env, "remote", "set-url", "origin", originUrl);
+        await Promise.all(
+          Object.entries(options.checkoutFiles).map(([path, contents]) =>
+            writeFile(join(workspace, path), contents),
+          ),
+        );
       } else {
         assert.fail(`Unsupported external composite step: ${step.uses}`);
       }
@@ -262,6 +269,13 @@ export async function runComposite(
         GITHUB_WORKSPACE: workspace,
       },
     );
+    if (step.id === "update" && result.code === 0) {
+      await Promise.all(
+        Object.entries(options.afterUpdateFiles).map(([path, contents]) =>
+          writeFile(join(workspace, path), contents),
+        ),
+      );
+    }
     if (step.id) {
       steps[step.id] = { outputs: readOutputs(await readFile(outputFile, "utf8")) };
     }

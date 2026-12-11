@@ -63,20 +63,22 @@ export async function describePreparedUpdate(
   update: TemplateUpdate,
   metadata: CommitMessage,
   patchResult: PatchApplicationResult,
+  patchPaths: readonly string[],
   gitRunner: GitRunner,
 ): Promise<PatchworksResult> {
   const { templateRepo, templateBranch, currentCommit, nextCommit, rebased } = update;
-  const changedFiles = await listChangedFiles(gitRunner);
-  const stagedFiles = await listStagedFiles(gitRunner);
-  const rejectFiles = [
-    ...new Set([
-      ...changedFiles.filter(
-        (file) => file.endsWith(".rej") || file.startsWith(".patchworks-rejects/"),
-      ),
-      ...patchResult.rejectArtifacts,
-    ]),
-  ].sort((left, right) => left.localeCompare(right));
-  const hadConflicts = patchResult.hadConflicts || rejectFiles.length > 0;
+  // A changed .gitignore can expose unrelated local files. Report only paths
+  // from the template change and artifacts this invocation actually created.
+  const owned = new Set([".patchworks.json", ...patchPaths, ...patchResult.rejectArtifacts]);
+  const changed = await listChangedFiles(gitRunner);
+  const stagedFiles = (await listStagedFiles(gitRunner)).filter((file) => owned.has(file));
+  const changedFiles = [...new Set([...changed, ...stagedFiles])]
+    .filter((file) => owned.has(file))
+    .sort((left, right) => left.localeCompare(right));
+  const rejectFiles = [...patchResult.rejectArtifacts].sort((left, right) =>
+    left.localeCompare(right),
+  );
+  const hadConflicts = patchResult.hadConflicts;
   const workflowChanges = changedFiles.some((file) => file.startsWith(".github/workflows/"));
   const shortCurrent = currentCommit.slice(0, 7);
   const shortNext = nextCommit.slice(0, 7);

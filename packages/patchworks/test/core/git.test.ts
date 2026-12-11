@@ -58,6 +58,27 @@ describe("Git process runner", () => {
     ).rejects.toThrow("produced more than 7 bytes");
   });
 
+  it("returns bounded patch bytes without decoding them as UTF-8", async () => {
+    const bytes = Buffer.from("caf\xe9\n", "latin1");
+    await writeFile(path.join(repository, "note.txt"), bytes);
+    await commitAll(repository, "add Latin-1 text");
+    const runner = createGitRunner(repository);
+    const args = ["show", "HEAD:note.txt"];
+    const result = await runner(args, { output: "buffer", maxOutputBytes: bytes.length });
+    expect(result.stdoutBytes).toEqual(bytes);
+    await expect(
+      runner(args, { output: "buffer", maxOutputBytes: bytes.length - 1 }),
+    ).rejects.toThrow("produced more than 4 bytes");
+  });
+
+  it("does not strip leading BOMs or reject literal replacement characters in paths", async () => {
+    const name = "\ufeff\ufffd.txt";
+    await writeFile(path.join(repository, name), "example");
+    const runner = createGitRunner(repository);
+    const result = await runner(["ls-files", "--others", "-z"], { output: "paths" });
+    expect(result.stdout).toBe(`${name}\0`);
+  });
+
   it("preserves the Git diagnostic if the process exits before consuming stdin", async () => {
     const runner = createGitRunner(repository);
     await expect(

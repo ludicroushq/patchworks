@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import process from "node:process";
+import { DIFF_ARGS } from "../core/git.js";
 import type { CommandResult, GitRunner } from "../core/git.js";
 import { describeWorkingTree, isWorkingTreeDirty } from "./status.js";
 
@@ -17,10 +18,12 @@ export type TemplateUpdate = TrackedTemplate & {
 };
 
 export type UpdatePatch = {
-  diff: string;
+  diff: Buffer;
   gitlinkPaths: ReadonlySet<string>;
   nextCommit: string;
   patchPaths: readonly string[];
+  removedPaths: ReadonlySet<string>;
+  replacedGitlinks: ReadonlySet<string>;
 };
 
 async function validateBranch(branch: string, gitRunner: GitRunner): Promise<void> {
@@ -67,25 +70,29 @@ async function hasCommit(gitRunner: GitRunner, commit: string): Promise<boolean>
   return result.code === 0;
 }
 
-function gitlinkPathsFromRawDiff(output: string): Set<string> {
+function pathsFromRawDiff(output: string) {
+  // With --no-renames -z, each metadata field is followed by exactly one path.
   const records = output.split("\0");
-  const gitlinks = new Set<string>();
-  for (let index = 0; index < records.length; index += 1) {
+  const patchPaths: string[] = [];
+  const gitlinkPaths = new Set<string>();
+  const removedPaths = new Set<string>();
+  const replacedGitlinks = new Set<string>();
+  if (records.pop() !== "") throw new Error("Incomplete raw Git diff");
+  for (let index = 0; index < records.length; index += 2) {
     const metadata = records[index];
-    if (!metadata?.startsWith(":")) {
-      continue;
-    }
-    const fields = metadata.slice(1).split(" ");
     const filePath = records[index + 1];
-    if (!filePath) {
-      continue;
+    if (!metadata?.startsWith(":") || !filePath) {
+      throw new Error("Invalid path record in raw Git diff");
     }
-    if (fields[0] === "160000" || fields[1] === "160000") {
-      gitlinks.add(filePath);
+    const [oldMode, newMode] = metadata.slice(1).split(" ", 2);
+    patchPaths.push(filePath);
+    if (oldMode === "160000" || newMode === "160000") {
+      gitlinkPaths.add(filePath);
     }
-    index += 1;
+    if (newMode === "000000") removedPaths.add(filePath);
+    else if (oldMode === "160000" && newMode !== "160000") replacedGitlinks.add(filePath);
   }
-  return gitlinks;
+  return { patchPaths, gitlinkPaths, removedPaths, replacedGitlinks };
 }
 
 export async function checkUpdatePreconditions(
@@ -168,36 +175,28 @@ export async function buildUpdatePatch(
   update: TemplateUpdate,
 ): Promise<UpdatePatch> {
   const { currentCommit, nextCommit } = update;
-  const pathspec = ["--", ".", ":(exclude).patchworks.json"];
-  const [diff, patchPathResult, rawDiff] = await Promise.all([
+  const range = [currentCommit, nextCommit, "--", ".", ":(exclude).patchworks.json"];
+  const [diff, rawDiff] = await Promise.all([
     gitRunner(
       [
-        "diff",
+        ...DIFF_ARGS,
         "--binary",
         "--full-index",
         "--find-renames",
-        currentCommit,
-        nextCommit,
-        ...pathspec,
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=3",
+        "--inter-hunk-context=0",
+        ...range,
       ],
-      { maxOutputBytes: PATCH_MAX_OUTPUT_BYTES },
+      { maxOutputBytes: PATCH_MAX_OUTPUT_BYTES, output: "buffer" },
     ),
-    gitRunner([
-      "diff",
-      "--name-only",
-      "--no-renames",
-      "-z",
-      currentCommit,
-      nextCommit,
-      ...pathspec,
-    ]),
-    gitRunner(["diff", "--raw", "--no-renames", "-z", currentCommit, nextCommit, ...pathspec]),
+    gitRunner([...DIFF_ARGS, "--raw", "--no-renames", "-z", ...range], { output: "paths" }),
   ]);
 
   return {
     nextCommit,
-    diff: diff.stdout,
-    patchPaths: patchPathResult.stdout.split("\0").filter(Boolean),
-    gitlinkPaths: gitlinkPathsFromRawDiff(rawDiff.stdout),
+    diff: diff.stdoutBytes ?? Buffer.from(diff.stdout),
+    ...pathsFromRawDiff(rawDiff.stdout),
   };
 }

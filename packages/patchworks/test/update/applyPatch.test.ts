@@ -41,13 +41,22 @@ describe("applyPatch", () => {
     });
     expect(runner).toHaveBeenNthCalledWith(
       1,
-      ["apply", "--check", "--index", "--binary", "--whitespace=nowarn", patchFile],
+      [
+        "apply",
+        "--check",
+        "--index",
+        "--binary",
+        "--no-ignore-whitespace",
+        "--whitespace=nowarn",
+        patchFile,
+      ],
       { allowFailure: true },
     );
     expect(runner).toHaveBeenNthCalledWith(2, [
       "apply",
       "--index",
       "--binary",
+      "--no-ignore-whitespace",
       "--whitespace=nowarn",
       patchFile,
     ]);

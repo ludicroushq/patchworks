@@ -5,11 +5,12 @@ import type {
   SpawnSyncReturns,
 } from "node:child_process";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { changedPathsDigest } from "./runtime.mjs";
 import { publishUpdate } from "./publisher.mjs";
 
 const origin = "https://github.test/owner/repo.git";
@@ -162,6 +163,76 @@ function fixture() {
 }
 
 describe("Patchworks publisher", () => {
+  it("refuses later edits to tracked paths outside the collected change set", async () => {
+    const { fetchImpl, options, transport, workspace } = fixture();
+    const expectedPathsDigest = changedPathsDigest(["tracked.txt"]);
+    writeFileSync(join(workspace, ".gitignore"), "new-rule\n");
+    await expect(publishUpdate({ ...options, expectedPathsDigest })).rejects.toThrow(
+      /paths changed/,
+    );
+    expect(transport).toEqual([]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(git(workspace, "diff", "--cached", "--name-only")).toBe("");
+  });
+
+  it.each(["build-cache.dat", "local.rej"])(
+    "stops before transport when an ignore rule change exposes %s",
+    async (file) => {
+      const { fetchImpl, options, pushRef, transport, workspace } = fixture();
+      writeFileSync(join(workspace, ".gitignore"), `${file}\n`);
+      git(workspace, "commit", "-am", "Ignore local file");
+      pushRef(baseRef);
+      writeFileSync(join(workspace, file), "local content\n");
+      expect(git(workspace, "status", "--porcelain")).toBe("");
+      writeFileSync(join(workspace, ".gitignore"), "other.dat\n");
+      const status = git(workspace, "status", "--porcelain");
+      const rejectFiles = file.endsWith(".rej") ? [file] : [];
+
+      await expect(publishUpdate({ ...options, rejectFiles })).rejects.toThrow(/untracked file/);
+
+      expect(transport).toEqual([]);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(git(workspace, "status", "--porcelain")).toBe(status);
+      expect(readFileSync(join(workspace, file), "utf8")).toBe("local content\n");
+    },
+  );
+
+  it.each(["missing", "ignored"])(
+    "stops before transport for a reported %s reject that was not prepared",
+    async (state) => {
+      const { fetchImpl, options, transport, workspace } = fixture();
+      if (state === "ignored") writeFileSync(join(workspace, "orphan.rej"), "local content\n");
+      await expect(publishUpdate({ ...options, rejectFiles: ["orphan.rej"] })).rejects.toThrow(
+        /reject artifact/,
+      );
+      expect(transport).toEqual([]);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("publishes only the replacement leaves of deleted tracked directories", async () => {
+    const { options, pushRef, remote, workspace } = fixture();
+    const paths = ["item[1]\n", "link"];
+    for (const path of paths) {
+      mkdirSync(join(workspace, path, "nested"), { recursive: true });
+      writeFileSync(join(workspace, path, "nested", "tracked"), "old\n");
+    }
+    git(workspace, "add", "-A");
+    git(workspace, "commit", "-m", "Add tracked directories");
+    pushRef(baseRef);
+    for (const path of paths) rmSync(join(workspace, path), { recursive: true });
+    writeFileSync(join(workspace, "item[1]\n"), "new\n");
+    symlinkSync("tracked.txt", join(workspace, "link"));
+    const status = git(workspace, "status", "--porcelain");
+
+    await publishUpdate(options);
+
+    expect(git(remote, "show", `${branchRef}:item[1]\n`)).toBe("new");
+    expect(git(remote, "show", `${branchRef}:link`)).toBe("tracked.txt");
+    expect(git(remote, "ls-tree", branchRef, "link")).toMatch(/^120000 blob/);
+    expect(git(workspace, "status", "--porcelain")).toBe(status);
+  });
+
   it("preserves a staged gitlink deletion even when the submodule checkout remains", async () => {
     const { options, pushRef, remote, workspace } = fixture();
     const submodule = mkdtempSync(join(workspace, "removed-"));
@@ -183,6 +254,22 @@ describe("Patchworks publisher", () => {
     expect(git(submodule, "show", "HEAD:dependency.txt")).toBe("dependency content");
   });
 
+  it("refuses an untracked file beside a prepared gitlink replacement", async () => {
+    const { baseSha, fetchImpl, options, pushRef, transport, workspace } = fixture();
+    git(workspace, "update-index", "--add", "--cacheinfo", `160000,${baseSha},item`);
+    git(workspace, "commit", "-m", "Add gitlink");
+    pushRef(baseRef);
+    git(workspace, "update-index", "--force-remove", "--", "item");
+    mkdirSync(join(workspace, "item"));
+    writeFileSync(join(workspace, "item", "child"), "prepared\n");
+    git(workspace, "add", "--intent-to-add", "--", "item/child");
+    writeFileSync(join(workspace, "item", "other"), "local\n");
+
+    await expect(publishUpdate(options)).rejects.toThrow(/untracked file .*item\/other/);
+    expect(transport).toEqual([]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("publishes the prepared tree, retaining staged gitlinks and including ignored reject artifacts", async () => {
     const { baseSha, fetchImpl, options, remote, transport, workspace } = fixture();
     const submodule = mkdtempSync(join(workspace, "submodule-"));
@@ -196,6 +283,7 @@ describe("Patchworks publisher", () => {
     git(workspace, "update-index", "--add", "--cacheinfo", `160000,${newPointer},${gitlink}`);
     writeFileSync(join(workspace, "new\nfile.txt"), "new content\n");
     writeFileSync(join(workspace, "ignored.rej"), "reject content\n");
+    git(workspace, "add", "--intent-to-add", "--force", "--", "new\nfile.txt", "ignored.rej");
     const status = git(workspace, "status", "--porcelain");
 
     await expect(publishUpdate({ ...options, rejectFiles: ["ignored.rej"] })).resolves.toEqual({

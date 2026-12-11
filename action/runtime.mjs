@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, lstatSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -767,12 +767,30 @@ export function runUpdate({
   return { reportPath, resolvedPackage };
 }
 
+/** @param {string[]} files */
+export function changedPathsDigest(files) {
+  return createHash("sha256")
+    .update(JSON.stringify([...new Set(files)].sort()))
+    .digest("hex");
+}
+
 /** @param {string} workspace @param {typeof spawnSync} [spawn] */
 export function readChangedPaths(workspace, spawn = spawnSync) {
-  const result = spawn("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
-    cwd: workspace,
-    encoding: "utf8",
-  });
+  const result = spawn(
+    "git",
+    [
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+      "--no-renames",
+      "--ignore-submodules=none",
+    ],
+    {
+      cwd: workspace,
+      encoding: "utf8",
+    },
+  );
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(`git status failed with status ${result.status ?? "unknown"}`);
@@ -803,9 +821,29 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   const reportedRejectFiles = safeJsonArray(
     reportValue(report, "rejectFiles", "reject_files"),
   ).filter(isRejectArtifact);
-  const rejectFiles = [
-    ...new Set([...changedFiles.filter(isRejectArtifact), ...reportedRejectFiles]),
-  ].sort();
+  // A template can itself contain .rej files. Keep the status fallback for
+  // legacy reports, but distinguish named template files from generated rejects.
+  const declaredPaths = reportValue(report, "changedFiles", "changed_files");
+  const reportedPaths = new Set(safeJsonArray(declaredPaths));
+  const digest = changedPathsDigest(changedFiles);
+  // Fall back to status only for older reports without a changed-file list.
+  // The checkout can change both before collection and before publication.
+  if (
+    declaredPaths !== undefined &&
+    (!isArray(declaredPaths) ||
+      !declaredPaths.every((file) => typeof file === "string") ||
+      changedPathsDigest([...reportedPaths, ...reportedRejectFiles]) !== digest)
+  ) {
+    throw new Error(
+      "The checkout paths do not match the Patchworks CLI report. Review the checkout and ignore rules before rerunning.",
+    );
+  }
+  const discoveredRejects = changedFiles.filter(
+    (file) =>
+      isRejectArtifact(file) &&
+      (file.startsWith(".patchworks-rejects/") || !reportedPaths.has(file)),
+  );
+  const rejectFiles = [...new Set([...discoveredRejects, ...reportedRejectFiles])].sort();
   const reportedHadConflicts = reportValue(report, "hadConflicts", "had_conflicts") === true;
   const hadConflicts =
     reportedHadConflicts || engineStatus === "conflicts" || rejectFiles.length > 0;
@@ -853,6 +891,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
         : []),
     ].join("\n"),
     outputs: {
+      changed_paths_digest: digest,
       commit_message: typeof commitMessage === "string" ? commitMessage : "",
       current_commit: commitOutput(reportValue(report, "currentCommit", "current_commit")),
       engine_status: engineStatus,

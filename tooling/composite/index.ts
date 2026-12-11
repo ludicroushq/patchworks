@@ -106,6 +106,9 @@ export async function verifyComposite(
       await verify(fixture, async (attempt = "initial") => {
         const result = await runComposite(action, resolve(repositoryRoot), resolve(tarball), {
           directory: join(directory, attempt),
+          afterUpdateFiles:
+            options.change === "late-edit" ? { "sample.txt": "unrelated local edit\n" } : {},
+          checkoutFiles: fixture.checkoutFiles,
           env: fixture.env,
           apiUrl: fixture.apiUrl,
           remote: fixture.remote,
@@ -165,11 +168,44 @@ export async function verifyComposite(
     assert.equal(await fixture.readRef(), head);
   });
 
-  for (const change of ["gitlink-update", "gitlink-delete", "gitlink-replace"] as const) {
+  await scenario(
+    "late-edit",
+    { change: "late-edit", token: defaultToken },
+    async (fixture, execute) => {
+      const result = await execute();
+      failed(result, "patchworks", /CLI report/);
+      assert.equal(
+        await readFile(join(result.workspace, "sample.txt"), "utf8"),
+        "unrelated local edit\n",
+      );
+      assert.equal(await readFile(join(result.workspace, "upstream.txt"), "utf8"), "upstream\n");
+      await checkNoPublication(fixture);
+    },
+  );
+
+  await scenario(
+    "unignore-reject",
+    { change: "unignore-reject", token: defaultToken },
+    async (fixture, execute) => {
+      const result = await execute();
+      failed(result, "patchworks", /CLI report/);
+      assert.equal(await readFile(join(result.workspace, "local.rej"), "utf8"), "local content\n");
+      await checkNoPublication(fixture);
+    },
+  );
+
+  for (const change of [
+    "directory-replace",
+    "gitlink-file",
+    "gitlink-update",
+    "gitlink-delete",
+    "gitlink-replace",
+  ] as const) {
     await scenario(change, { change, token: defaultToken }, async (fixture, execute) => {
       const result = await execute();
       const { head } = await checkPublication(fixture, result);
       assert.equal(result.outputs["engine-status"], "updated");
+      assert.equal(result.outputs["has-rejects"], "false");
       const templateTree = await git(fixture.template, fixture.env, "ls-tree", "-rz", fixture.next);
       const publishedTree = await git(fixture.remote, fixture.env, "ls-tree", "-rz", head);
       assert.deepEqual(

@@ -1,0 +1,355 @@
+import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createGitRunner } from "../../src/core/git.js";
+import { runPatchworksUpdate } from "../../src/update/index.js";
+import { commitAll, createBasicRepositories, git, writePatchworksConfig } from "./helpers.js";
+import type { TestRepository } from "./helpers.js";
+
+describe("update transaction ownership", () => {
+  let repos: TestRepository;
+
+  beforeEach(async () => {
+    repos = await createBasicRepositories();
+  });
+
+  afterEach(async () => {
+    await rm(repos.root, { recursive: true, force: true });
+  });
+
+  async function failAfterApply(edit: () => Promise<void>) {
+    const { project } = repos;
+    const realGit = createGitRunner(project);
+    const failure = new Error("failed to collect the result");
+    let injected = false;
+    await expect(
+      runPatchworksUpdate({
+        workspace: project,
+        gitRunner: async (args, options) => {
+          if (!injected && args[0] === "diff" && args.includes("HEAD")) {
+            injected = true;
+            await edit();
+            throw failure;
+          }
+          return realGit(args, options);
+        },
+      }),
+    ).rejects.toThrow(failure.message);
+    expect(injected).toBe(true);
+    await expect(access(join(project, ".git", "patchworks.lock"))).rejects.toThrow("ENOENT");
+    expect(await git(project, "for-each-ref", "refs/patchworks")).toBe("");
+  }
+
+  async function expectUnchanged() {
+    const { project } = repos;
+    expect(await git(project, "status", "--porcelain", "--untracked-files=all")).toBe("");
+    expect(await git(project, "write-tree")).toBe(await git(project, "rev-parse", "HEAD^{tree}"));
+    expect(await readFile(join(project, ".patchworks.json"), "utf8")).toBe(
+      (await git(project, "show", "HEAD:.patchworks.json")) + "\n",
+    );
+  }
+
+  async function conflict() {
+    const { project, template } = repos;
+    await writeFile(join(project, "hello.txt"), "local\n");
+    await commitAll(project, "customize");
+    await writeFile(join(template, "hello.txt"), "template\n");
+    await writeFile(join(template, "added.txt"), "clean addition\n");
+    return commitAll(template, "change both files");
+  }
+
+  it.each(["hello.txt.rej", "hello.txt.rej/note"])(
+    "refuses a conflicting patch containing %s before writing",
+    async (name) => {
+      const { project, template } = repos;
+      await conflict();
+      if (name.includes("/")) await mkdir(join(template, "hello.txt.rej"));
+      await writeFile(join(template, name), "template payload\n");
+      await git(template, "add", "-A");
+      await git(template, "commit", "--amend", "--no-edit");
+      await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(/hello\.txt\.rej/);
+      await expectUnchanged();
+    },
+  );
+
+  it("does not remove a user's reject siblings or edited conflict artifacts on rollback", async () => {
+    const { project } = repos;
+    const commit = await conflict();
+    const moved = join(project, ".patchworks-rejects", commit, "files", "hello.txt.rej");
+    const originalIndex = await git(project, "ls-files", "--stage");
+    const siblings = [join(project, "hello.txt.rej"), join(project, "added.txt.rej")];
+    const local = [...siblings, moved];
+    await failAfterApply(async () => {
+      await Promise.all(local.map((file) => writeFile(file, "handwritten notes\n")));
+    });
+    expect(await Promise.all(local.map((file) => readFile(file, "utf8")))).toEqual(
+      local.map(() => "handwritten notes\n"),
+    );
+    expect(await git(project, "ls-files", "--stage")).toBe(originalIndex);
+    await expect(access(join(project, "added.txt"))).rejects.toThrow("ENOENT");
+    await expect(
+      access(join(project, ".patchworks-rejects", commit, "template.patch")),
+    ).rejects.toThrow("ENOENT");
+    expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("local\n");
+  });
+
+  it("preserves later worktree and index edits even on the exact paths it touched", async () => {
+    const { project, template } = repos;
+    await writeFile(join(template, "hello.txt"), "new version\n");
+    await writeFile(join(template, "generated.txt"), "generated\n");
+    await writeFile(join(template, "temporary.txt"), "remove me\n");
+    await commitAll(template, "update");
+    await failAfterApply(async () => {
+      await writeFile(join(project, "hello.txt"), "new unstaged work\n");
+      await writeFile(join(project, "generated.txt"), "new staged work\n");
+      await git(project, "add", "generated.txt");
+      await writeFile(join(project, "generated.txt"), "newer unstaged work\n");
+    });
+    expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("new unstaged work\n");
+    expect(await git(project, "show", ":generated.txt")).toBe("new staged work");
+    expect(await readFile(join(project, "generated.txt"), "utf8")).toBe("newer unstaged work\n");
+    await expect(access(join(project, "temporary.txt"))).rejects.toThrow("ENOENT");
+    expect(await git(project, "diff", "--name-only", "--", ".patchworks.json")).toBe("");
+  });
+
+  it("does not claim newly visible local files when ignore rules change", async () => {
+    const { project, template } = repos;
+    await Promise.all(
+      [project, template].map((dir) => writeFile(join(dir, ".gitignore"), "cache.*\n")),
+    );
+    const start = await commitAll(template, "ignore cache");
+    await writePatchworksConfig(project, template, start);
+    await commitAll(project, "ignore cache");
+    await writeFile(join(project, "cache.rej"), "local\n");
+    await writeFile(join(template, ".gitignore"), "other\n");
+    await commitAll(template, "stop ignoring");
+    const result = await runPatchworksUpdate({ workspace: project });
+    expect(result.changedFiles).toEqual([".gitignore", ".patchworks.json"]);
+    expect(result.status).toBe("updated");
+    expect(result.rejectFiles).toEqual([]);
+    expect(await readFile(join(project, "cache.rej"), "utf8")).toBe("local\n");
+  });
+
+  it("refuses a plain file replaced with a directory before changing the index", async () => {
+    const { project, template } = repos;
+    await rm(join(template, "hello.txt"));
+    await mkdir(join(template, "hello.txt"));
+    await writeFile(join(template, "hello.txt", "child"), "replacement\n");
+    await commitAll(template, "replace file with directory");
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(
+      /file-to-directory.*hello\.txt/i,
+    );
+    await expectUnchanged();
+  });
+
+  it("restores the exact gitlink and empty checkout after a nested replacement fails, then retries", async () => {
+    const { template, project } = repos;
+    await setupGitlink();
+    await git(template, "update-index", "--force-remove", "item");
+    await mkdir(join(template, "item", "deep"));
+    await writeFile(join(template, "item", "deep", "child"), "replacement\n");
+    const end = await commitAll(template, "replace gitlink");
+    const index = await git(project, "ls-files", "--stage");
+    await failAfterApply(async () => {});
+    await expectUnchanged();
+    expect(await git(project, "ls-files", "--stage")).toBe(index);
+    expect(await readdir(join(project, "item"))).toEqual([]);
+    const result = await runPatchworksUpdate({ workspace: project });
+    expect(result).toMatchObject({ status: "updated", nextCommit: end, stagedFiles: ["item"] });
+    expect(await readFile(join(project, "item", "deep", "child"), "utf8")).toBe("replacement\n");
+  });
+
+  it.each([" ", "\r"])(
+    "updates only the named sibling when its root ends in %j",
+    async (suffix) => {
+      const { project, template } = repos;
+      const sibling = project + suffix;
+      await git(repos.root, "clone", "--quiet", project, sibling);
+      await writeFile(join(template, "hello.txt"), "only the sibling\n");
+      await commitAll(template, "update");
+      await runPatchworksUpdate({ workspace: sibling });
+      expect(await readFile(join(sibling, "hello.txt"), "utf8")).toBe("only the sibling\n");
+      await expectUnchanged();
+    },
+  );
+
+  it.each(["--skip-worktree", "--assume-unchanged"])(
+    "refuses to update a path hidden by %s",
+    async (flag) => {
+      const { project, template } = repos;
+      await git(project, "update-index", flag, "hello.txt");
+      await writeFile(join(project, "hello.txt"), "my copy\n");
+      await writeFile(join(template, "hello.txt"), "template copy\n");
+      await commitAll(template, "update");
+      await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(
+        /hello.txt.*skip-worktree|skip-worktree.*hello.txt/,
+      );
+      expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("my copy\n");
+      await expectUnchanged();
+    },
+  );
+
+  it("stops before applying a conflicted patch that also moves a gitlink", async () => {
+    const { template, project } = repos;
+    const start = await setupGitlink();
+    await writeFile(join(project, "hello.txt"), "local\n");
+    await commitAll(project, "track pointer and customize");
+    await git(template, "update-index", "--cacheinfo", `160000,${start},item`);
+    await writeFile(join(template, "hello.txt"), "upstream\n");
+    await commitAll(template, "update pointer and text");
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow("gitlink item");
+    await expectUnchanged();
+  });
+
+  it("leaves a populated submodule alone when a template would write into its checkout", async () => {
+    const { template, project } = repos;
+    await setupGitlink();
+    await git(template, "update-index", "--force-remove", "item");
+    await writeFile(join(template, "item", "child"), "replacement\n");
+    await commitAll(template, "replace gitlink");
+    const keep = join(project, "item", "local");
+    await writeFile(keep, "my copy\n");
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(/populated gitlink/);
+    expect(await readFile(keep, "utf8")).toBe("my copy\n");
+    await expectUnchanged();
+  });
+
+  it("rolls back an interrupted reject apply instead of advancing tracking", async () => {
+    const { project } = repos;
+    await conflict();
+    const realGit = createGitRunner(project);
+    await expect(
+      runPatchworksUpdate({
+        workspace: project,
+        gitRunner: async (args, options) => {
+          const result = await realGit(args, options);
+          return args.includes("--reject")
+            ? { ...result, code: 128, stderr: "interrupted" }
+            : result;
+        },
+      }),
+    ).rejects.toThrow("interrupted");
+    await expectUnchanged();
+    expect(await runPatchworksUpdate({ workspace: project })).toMatchObject({
+      status: "conflicts",
+    });
+  });
+
+  it.each(["hello.txt", ".patchworks.json", "new.txt"])(
+    "preserves an edit to %s between the successful check and apply",
+    async (file) => {
+      const { project, template } = repos;
+      await writeFile(join(template, "hello.txt"), "new version\n");
+      await writeFile(join(template, "new.txt"), "new addition\n");
+      await commitAll(template, "update");
+      const realGit = createGitRunner(project);
+      let injected = false;
+      await expect(
+        runPatchworksUpdate({
+          workspace: project,
+          gitRunner: async (args, options) => {
+            if (args[0] === "apply" && args[1] === "--index") {
+              injected = true;
+              await writeFile(join(project, file), "mid-run edits\n");
+            }
+            return realGit(args, options);
+          },
+        }),
+      ).rejects.toThrow(/does not match index|already exists|\.patchworks.json.*changed/);
+      expect(injected).toBe(true);
+      expect(await readFile(join(project, file), "utf8")).toBe("mid-run edits\n");
+      expect(await git(project, "diff", "--name-only", "HEAD")).toBe(
+        file === "new.txt" ? "" : file,
+      );
+      expect(await git(project, "diff", "--cached", "--name-only")).toBe("");
+      expect(await git(project, "ls-files", "--others", "--exclude-standard")).toBe(
+        file === "new.txt" ? file : "",
+      );
+    },
+  );
+
+  async function setupGitlink() {
+    const { template, project, firstCommit } = repos;
+    await Promise.all(
+      [template, project].map(async (dir) => {
+        await mkdir(join(dir, "item"));
+        await git(dir, "update-index", "--add", "--cacheinfo", `160000,${firstCommit},item`);
+      }),
+    );
+    const start = await commitAll(template, "track pointer");
+    await writePatchworksConfig(project, template, start);
+    await commitAll(project, "track pointer");
+    return start;
+  }
+
+  it("keeps an ordinary gitlink replacement file unstaged for review", async () => {
+    const { template, project } = repos;
+    await setupGitlink();
+    await git(template, "update-index", "--force-remove", "item");
+    await rm(join(template, "item"), { recursive: true });
+    await writeFile(join(template, "item"), "replacement\n");
+    await commitAll(template, "replace gitlink");
+    await failAfterApply(async () => {});
+    await expectUnchanged();
+    const result = await runPatchworksUpdate({ workspace: project });
+    expect(result).toMatchObject({ status: "updated", stagedFiles: ["item"] });
+    expect(await git(project, "diff", "--cached", "--name-status")).toBe("D\titem");
+    expect(await git(project, "diff", "--name-status", "--", "item")).toBe("A\titem");
+    expect(await readFile(join(project, "item"), "utf8")).toBe("replacement\n");
+  });
+
+  it("does not classify ordinary template .rej files as failed hunks", async () => {
+    const { project, template } = repos;
+    await writeFile(join(template, "example.rej"), "fixture\n");
+    await commitAll(template, "ordinary fixture");
+    const result = await runPatchworksUpdate({ workspace: project });
+    expect(result).toMatchObject({
+      status: "updated",
+      rejectFiles: [],
+      changedFiles: [".patchworks.json", "example.rej"],
+    });
+  });
+  it("preserves a reject sibling created after the strict checks", async () => {
+    const { project } = repos;
+    await conflict();
+    const realGit = createGitRunner(project);
+    const sibling = join(project, "hello.txt.rej");
+    await expect(
+      runPatchworksUpdate({
+        workspace: project,
+        gitRunner: async (args, options) => {
+          const result = await realGit(args, options);
+          if (args.includes("--reverse")) await writeFile(sibling, "local notes\n");
+          return result;
+        },
+      }),
+    ).rejects.toThrow(/hello.txt.rej appeared/);
+    expect(await readFile(sibling, "utf8")).toBe("local notes\n");
+    expect(await git(project, "status", "--porcelain")).toBe("?? hello.txt.rej");
+  });
+
+  it("preserves a later edit to the tracking file while rolling back other files", async () => {
+    const { project, template } = repos;
+    await writeFile(join(template, "hello.txt"), "updated\n");
+    await commitAll(template, "update");
+    const config = join(project, ".patchworks.json");
+    await failAfterApply(() => writeFile(config, "user changes\n"));
+    expect(await readFile(config, "utf8")).toBe("user changes\n");
+    expect(await git(project, "diff", "--name-only")).toBe(".patchworks.json");
+  });
+
+  it("preserves a user-staged empty file when removing other intent-to-add entries", async () => {
+    const { project, template } = repos;
+    await writeFile(join(template, "staged"), "template content\n");
+    await writeFile(join(template, "unstaged"), "template content\n");
+    await commitAll(template, "two additions");
+    await failAfterApply(async () => {
+      await writeFile(join(project, "staged"), "");
+      await git(project, "add", "--", "staged");
+      await writeFile(join(project, "unstaged"), "user content\n");
+    });
+    expect(await git(project, "diff", "--cached", "--name-only")).toBe("staged");
+    expect(await git(project, "ls-files", "--others", "--exclude-standard")).toBe("unstaged");
+    expect(await readFile(join(project, "unstaged"), "utf8")).toBe("user content\n");
+  });
+});
