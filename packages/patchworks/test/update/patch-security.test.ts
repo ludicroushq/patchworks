@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitRunner } from "../../src/core/git.js";
+import { createPatchRecovery } from "../../src/update/ownership.js";
 import { applyPatch, preparePatchPaths } from "../../src/update/patch.js";
 
 function result(code = 0, stdout = "", stderr = "") {
@@ -79,7 +80,7 @@ describe("patch path safety", () => {
       .mockResolvedValueOnce(result(1))
       .mockResolvedValueOnce(result(0));
 
-    const recovery = { artifactFiles: [], artifactDirectories: [] };
+    const recovery = createPatchRecovery(workspace, [], runner);
     await expect(applyPatch(workspace, patchFile, commit, [], runner, recovery)).resolves.toEqual({
       alreadyApplied: false,
       hadConflicts: false,

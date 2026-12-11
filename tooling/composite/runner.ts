@@ -172,6 +172,7 @@ export async function runComposite(
     directory: string;
     afterUpdateFiles: Record<string, string>;
     checkoutFiles: Record<string, string>;
+    populatedGitlink: { path: string; repository: string } | undefined;
     remote: string;
     apiUrl: string;
     token: string;
@@ -239,6 +240,10 @@ export async function runComposite(
         assert.ok(ref, "Composite checkout needs a base branch");
         await git(workspace, env, "clone", "--no-local", "--branch", ref, options.remote, ".");
         await git(workspace, env, "remote", "set-url", "origin", originUrl);
+        if (options.populatedGitlink) {
+          const { repository: dependency, path } = options.populatedGitlink;
+          await git(workspace, env, "clone", "--no-local", dependency, path);
+        }
         await Promise.all(
           Object.entries(options.checkoutFiles).map(([path, contents]) =>
             writeFile(join(workspace, path), contents),

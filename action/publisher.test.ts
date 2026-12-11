@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { changedPathsDigest } from "./runtime.mjs";
+import { changedPathsDigest, collectReport } from "./runtime.mjs";
 import { publishUpdate } from "./publisher.mjs";
 
 const origin = "https://github.test/owner/repo.git";
@@ -246,12 +246,31 @@ describe("Patchworks publisher", () => {
     pushRef(baseRef);
     git(workspace, "update-index", "--force-remove", "--", gitlink);
 
-    await expect(publishUpdate(options)).resolves.toMatchObject({
+    // Older CLIs include both the deletion and the untracked nested checkout.
+    const reportPath = join(remote, "report.json");
+    writeFileSync(
+      reportPath,
+      JSON.stringify({
+        changedFiles: [gitlink, `${gitlink}/`, "tracked.txt"],
+        commitMessage: "Remove dependency",
+        prTitle: "Remove dependency",
+      }),
+    );
+    const { changedFiles, outputs } = collectReport({ workspace, reportPath });
+    expect(changedFiles).toEqual([gitlink, "tracked.txt"]);
+    await expect(
+      publishUpdate({
+        ...options,
+        expectedPathsDigest: outputs.changed_paths_digest,
+      }),
+    ).resolves.toMatchObject({
       "pull-request-operation": "created",
     });
 
     expect(git(remote, "ls-tree", branchRef, "--", gitlink)).toBe("");
     expect(git(submodule, "show", "HEAD:dependency.txt")).toBe("dependency content");
+    git(workspace, "clone", "--no-local", submodule, "unrelated");
+    expect(() => collectReport({ workspace, reportPath })).toThrow(/checkout paths do not match/);
   });
 
   it("refuses an untracked file beside a prepared gitlink replacement", async () => {

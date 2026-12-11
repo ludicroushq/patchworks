@@ -109,6 +109,7 @@ export async function verifyComposite(
           afterUpdateFiles:
             options.change === "late-edit" ? { "sample.txt": "unrelated local edit\n" } : {},
           checkoutFiles: fixture.checkoutFiles,
+          populatedGitlink: fixture.populatedGitlink,
           env: fixture.env,
           apiUrl: fixture.apiUrl,
           remote: fixture.remote,
@@ -199,6 +200,7 @@ export async function verifyComposite(
     "gitlink-file",
     "gitlink-update",
     "gitlink-delete",
+    "gitlink-delete-populated",
     "gitlink-replace",
   ] as const) {
     await scenario(change, { change, token: defaultToken }, async (fixture, execute) => {
@@ -208,6 +210,11 @@ export async function verifyComposite(
       assert.equal(result.outputs["has-rejects"], "false");
       const templateTree = await git(fixture.template, fixture.env, "ls-tree", "-rz", fixture.next);
       const publishedTree = await git(fixture.remote, fixture.env, "ls-tree", "-rz", head);
+      if (fixture.populatedGitlink) {
+        const retained = join(result.workspace, fixture.populatedGitlink.path);
+        assert.equal(await readFile(join(retained, "dependency.txt"), "utf8"), "version one\n");
+        assert.equal(await git(retained, fixture.env, "status", "--porcelain"), "");
+      }
       assert.deepEqual(
         publishedTree.split("\0").filter((entry) => !entry.endsWith("\t.patchworks.json")),
         templateTree.split("\0"),
@@ -247,23 +254,23 @@ export async function verifyComposite(
     },
   );
 
-  await scenario(
-    "workflow-permission",
-    { change: "workflow", token: defaultToken },
-    async (fixture, execute) => {
+  for (const change of ["workflow", "workflow-rename"] as const) {
+    const name = change === "workflow" ? "workflow-permission" : change;
+    await scenario(name, { change, token: defaultToken }, async (fixture, execute) => {
       const result = await execute();
       failed(result, "Check workflow update permissions", /GITHUB_TOKEN cannot push/);
       assert.equal(result.outputs["workflow-changes"], "true");
       assert.equal(result.outputs["workflow-files"], workflowFile);
       assert.equal(result.outputs["workflow-files-json"], JSON.stringify([workflowFile]));
       assert.deepEqual(fixture.requests, ["pulls:open", "branch"]);
+      const destination = change === "workflow" ? workflowFile : "retired.txt";
       assert.equal(
-        await readFile(join(result.workspace, workflowFile), "utf8"),
+        await readFile(join(result.workspace, destination), "utf8"),
         "name: Fixture workflow\non: [push]\n",
       );
       await checkNoPublication(fixture);
-    },
-  );
+    });
+  }
 
   await scenario(
     "interrupted-creation",

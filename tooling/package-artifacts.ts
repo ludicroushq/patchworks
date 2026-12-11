@@ -339,7 +339,8 @@ async function verifyConsumer(
   const installCommand =
     manager === "npm"
       ? ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
-      : ["bun", "install", "--ignore-scripts"];
+      : // A mise shim resolved from the temporary consumer has no project pins.
+        [process.execPath, "install", "--ignore-scripts"];
   await run(installCommand, directory);
 
   const executable = join(directory, "node_modules", ".bin", "patchworks");

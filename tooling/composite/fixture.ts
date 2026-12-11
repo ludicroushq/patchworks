@@ -17,12 +17,14 @@ type FixtureOptions = {
     | "clean"
     | "conflict"
     | "workflow"
+    | "workflow-rename"
     | "late-edit"
     | "unignore-reject"
     | "directory-replace"
     | "gitlink-file"
     | "gitlink-update"
     | "gitlink-delete"
+    | "gitlink-delete-populated"
     | "gitlink-replace";
   token: string;
   race?: "absent" | "existing";
@@ -83,7 +85,14 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
     }),
   );
 
-  if (options.change === "unignore-reject") {
+  async function addWorkflow(directory: string) {
+    await mkdir(join(directory, ".github", "workflows"), { recursive: true });
+    await writeFile(join(directory, workflowFile), "name: Fixture workflow\non: [push]\n");
+  }
+
+  if (options.change === "workflow-rename") {
+    await Promise.all([template, project].map(addWorkflow));
+  } else if (options.change === "unignore-reject") {
     checkoutFiles["local.rej"] = "local content\n";
     await Promise.all(
       [template, project].map((directory) => writeFile(join(directory, ".gitignore"), "*.rej\n")),
@@ -120,8 +129,9 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
   const current = await commit(template, env, "Initial fixture template");
   let next = current;
   if (options.change === "workflow") {
-    await mkdir(join(template, ".github", "workflows"), { recursive: true });
-    await writeFile(join(template, workflowFile), "name: Fixture workflow\non: [push]\n");
+    await addWorkflow(template);
+  } else if (options.change === "workflow-rename") {
+    await git(template, env, "mv", workflowFile, "retired.txt");
   } else if (options.change === "late-edit") {
     await writeFile(join(template, "upstream.txt"), "upstream\n");
   } else if (options.change === "unignore-reject") {
@@ -137,6 +147,7 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
     await git(template, env, "update-index", "--cacheinfo", `160000,${pointer},${gitlink}`);
   } else if (
     options.change === "gitlink-delete" ||
+    options.change === "gitlink-delete-populated" ||
     options.change === "gitlink-replace" ||
     options.change === "gitlink-file"
   ) {
@@ -275,6 +286,10 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
   return {
     env: fixtureEnv,
     checkoutFiles,
+    populatedGitlink:
+      options.change === "gitlink-delete-populated"
+        ? { path: gitlink, repository: join(root, "dependency") }
+        : undefined,
     remote,
     template,
     baseCommit,

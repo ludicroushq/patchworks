@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandResult, GitRunner } from "../../src/core/git.js";
+import { createPatchRecovery } from "../../src/update/ownership.js";
 import { applyPatch, preparePatchPaths } from "../../src/update/patch.js";
 
 function result(code: number, stdout = "", stderr = ""): CommandResult {
@@ -29,10 +30,14 @@ describe("applyPatch", () => {
       .mockResolvedValueOnce(result(0))
       .mockResolvedValueOnce(result(0));
 
-    const applied = await applyPatch(workspace, patchFile, "a".repeat(40), [], runner, {
-      artifactFiles: [],
-      artifactDirectories: [],
-    });
+    const applied = await applyPatch(
+      workspace,
+      patchFile,
+      "a".repeat(40),
+      [],
+      runner,
+      createPatchRecovery(workspace, [], runner),
+    );
 
     expect(applied).toEqual({
       alreadyApplied: false,
@@ -69,10 +74,14 @@ describe("applyPatch", () => {
       .mockResolvedValueOnce(result(0));
 
     await expect(
-      applyPatch(workspace, patchFile, "b".repeat(40), [], runner, {
-        artifactFiles: [],
-        artifactDirectories: [],
-      }),
+      applyPatch(
+        workspace,
+        patchFile,
+        "b".repeat(40),
+        [],
+        runner,
+        createPatchRecovery(workspace, [], runner),
+      ),
     ).resolves.toEqual({
       alreadyApplied: true,
       hadConflicts: false,
@@ -89,7 +98,7 @@ describe("applyPatch", () => {
       .mockResolvedValueOnce(result(1, "", "patch failed"));
     const commit = "c".repeat(40);
 
-    const recovery = { artifactFiles: [], artifactDirectories: [] };
+    const recovery = createPatchRecovery(workspace, [], runner);
     const applied = await applyPatch(workspace, patchFile, commit, [], runner, recovery);
 
     expect(applied).toEqual({

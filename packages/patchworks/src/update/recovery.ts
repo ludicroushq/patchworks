@@ -7,7 +7,7 @@ import { isErrnoException, pathState } from "../core/filesystem.js";
 import type { GitRunner } from "../core/git.js";
 import { replacePatchworksConfig, writePatchworksConfig } from "./config.js";
 import type { PatchworksConfigFile } from "./config.js";
-import { capturePatchState } from "./ownership.js";
+import { createPatchRecovery } from "./ownership.js";
 import {
   applyPatch,
   assertSafeAncestors,
@@ -79,9 +79,8 @@ export async function beginUpdateTransaction(workspace: string, gitRunner: GitRu
   const temporaryRefs: string[] = [];
   let temporaryDirectory: string | undefined;
   let preparedPaths: PreparedPatchPath[] = [];
-  const patchRecovery: PatchRecovery = { artifactFiles: [], artifactDirectories: [] };
+  let patchRecovery: PatchRecovery | undefined;
   const missingDirectories = new Set<string>();
-  let checkOwnership: Awaited<ReturnType<typeof capturePatchState>> | undefined;
   let configToRestore: { original: PatchworksConfigFile; written: Buffer } | undefined;
   const failures: string[] = [];
 
@@ -121,23 +120,8 @@ export async function beginUpdateTransaction(workspace: string, gitRunner: GitRu
         replacedGitlinks: patch.replacedGitlinks,
         missingDirectories,
       });
-      const result = await applyPatch(
-        workspace,
-        patchFile,
-        nextCommit,
-        preparedPaths,
-        gitRunner,
-        patchRecovery,
-      );
-      if (patchRecovery.mode) {
-        checkOwnership = await capturePatchState(
-          workspace,
-          preparedPaths,
-          patchRecovery,
-          gitRunner,
-        );
-      }
-      return result;
+      patchRecovery = createPatchRecovery(workspace, preparedPaths, gitRunner);
+      return applyPatch(workspace, patchFile, nextCommit, preparedPaths, gitRunner, patchRecovery);
     },
     async recordConfig(configFile: PatchworksConfigFile, nextCommit: string): Promise<void> {
       const written = await writePatchworksConfig(
@@ -161,16 +145,9 @@ export async function beginUpdateTransaction(workspace: string, gitRunner: GitRu
           );
         }
         await attemptCleanup(failures, "Restore patch paths", async () => {
-          const ownership = await checkOwnership?.(failures);
-          if (patchRecovery.mode) patchRecovery.artifactDirectories.push(...missingDirectories);
-          await rollbackPatch(
-            workspace,
-            preparedPaths,
-            patchRecovery,
-            gitRunner,
-            failures,
-            ownership,
-          );
+          if (!patchRecovery?.mode) return;
+          patchRecovery.artifactDirectories.push(...missingDirectories);
+          await rollbackPatch(workspace, preparedPaths, patchRecovery, gitRunner, failures);
         });
       } finally {
         await release();
@@ -230,12 +207,8 @@ async function rollbackPatch(
   recovery: PatchRecovery,
   gitRunner: GitRunner,
   failures: string[],
-  { preserved, changedIndex } = { preserved: new Set<string>(), changedIndex: new Set<string>() },
 ): Promise<void> {
-  if (!recovery.mode) {
-    return;
-  }
-
+  const { preserved, changedIndex, indexOnly } = await recovery.ownership.inspect(failures);
   // A later file edit is independent of the intent-to-add entry we created.
   // Keep its bytes but remove our index entry unless the user staged it.
   const addedPaths = recovery.artifactFiles.filter((file) => !changedIndex.has(file));
@@ -257,6 +230,24 @@ async function rollbackPatch(
     );
   }
 
+  // A worktree edit can arrive before ordinary files are unstaged. Removing
+  // our stage in that case must leave the editor's bytes untouched.
+  const stagesToRestore = preparedPaths
+    .filter((item) => item.wasTracked && indexOnly.has(item.path))
+    .map((item) => item.path);
+  for (let i = 0; i < stagesToRestore.length; i += 200) {
+    await attemptCleanup(failures, "Restore index without replacing later edits", () =>
+      gitRunner([
+        "--literal-pathspecs",
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--",
+        ...stagesToRestore.slice(i, i + 200),
+      ]),
+    );
+  }
+
   const trackedPaths: string[] = [];
   for (const prepared of preparedPaths) {
     const relativePath = prepared.path;
@@ -271,7 +262,8 @@ async function rollbackPatch(
       });
     }
   }
-  for (const reject of recovery.pendingRejects ?? []) {
+  for (const reject of recovery.pendingRejects) {
+    if (preserved.has(reject)) continue;
     await attemptCleanup(failures, `Remove ${reject}`, () =>
       removeGeneratedPath(workspace, reject),
     );

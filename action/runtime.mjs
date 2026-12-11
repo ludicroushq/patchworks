@@ -741,7 +741,12 @@ export function runUpdate({
   delete env["GITHUB_TOKEN"];
   delete env["PATCHWORKS_TOKEN"];
 
-  appendGitConfig(env, templateAuthentication(readTemplateRepository(workspace), serverUrl, token));
+  // Older CLIs use Git's default rename detection in their changed-file list.
+  // Keep both endpoints visible to collection and the workflow permission guard.
+  appendGitConfig(env, [
+    ...templateAuthentication(readTemplateRepository(workspace), serverUrl, token),
+    ["diff.renames", "false"],
+  ]);
 
   const result = spawn(
     "npm",
@@ -774,28 +779,67 @@ export function changedPathsDigest(files) {
     .digest("hex");
 }
 
+/** @param {string} rawDiff */
+export function indexChanges(rawDiff) {
+  const records = rawDiff.split("\0");
+  const changes = [];
+  for (let index = 0; index < records.length - 1; index += 2) {
+    const [oldMode, newMode] = records[index]?.slice(1).split(" ") ?? [];
+    const path = records[index + 1];
+    if (!path || !oldMode || !newMode) {
+      throw new Error("Unable to parse the prepared Git index");
+    }
+    changes.push({ oldMode, newMode, path });
+  }
+  return changes;
+}
+
+/** @param {ReturnType<typeof indexChanges>} changes */
+export function removedGitlinkDirectories(changes) {
+  return new Set(
+    changes
+      .filter(({ oldMode, newMode }) => oldMode === "160000" && newMode === "000000")
+      .map(({ path }) => `${path}/`),
+  );
+}
+
+/** @param {string} workspace @param {typeof spawnSync} spawn @param {string[]} args */
+function readCheckout(workspace, spawn, args) {
+  const result = spawn("git", args, { cwd: workspace, encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`git ${args[0]} failed with status ${result.status ?? "unknown"}`);
+  }
+  return result.stdout ?? "";
+}
+
 /** @param {string} workspace @param {typeof spawnSync} [spawn] */
 export function readChangedPaths(workspace, spawn = spawnSync) {
-  const result = spawn(
-    "git",
-    [
+  return parseGitStatus(
+    readCheckout(workspace, spawn, [
       "status",
       "--porcelain=v1",
       "-z",
       "--untracked-files=all",
       "--no-renames",
       "--ignore-submodules=none",
-    ],
-    {
-      cwd: workspace,
-      encoding: "utf8",
-    },
+    ]),
   );
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(`git status failed with status ${result.status ?? "unknown"}`);
-  }
-  return parseGitStatus(result.stdout ?? "");
+}
+
+/** @param {string[]} files @param {string} workspace @param {typeof spawnSync} spawn @returns {Set<string>} */
+function retainedCheckouts(files, workspace, spawn) {
+  if (!files.some((file) => file.endsWith("/"))) return new Set();
+  const diff = readCheckout(workspace, spawn, [
+    "diff",
+    "--cached",
+    "--raw",
+    "--no-color",
+    "--no-renames",
+    "--ignore-submodules=none",
+    "-z",
+  ]);
+  return removedGitlinkDirectories(indexChanges(diff));
 }
 
 /** @param {{ reportPath: string, workspace: string, spawn?: typeof spawnSync }} options */
@@ -815,7 +859,12 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
     throw new Error("Patchworks report must be a JSON object");
   }
 
-  const changedFiles = readChangedPaths(workspace, spawn);
+  const checkoutPaths = readChangedPaths(workspace, spawn);
+  // After a staged gitlink deletion, Git can also report the on-disk checkout
+  // as "?? path/". Older CLIs include that directory in changedFiles. Bind the
+  // deletion itself to the digest, never the retained repository or its files.
+  const retained = retainedCheckouts(checkoutPaths, workspace, spawn);
+  const changedFiles = checkoutPaths.filter((file) => !retained.has(file));
   const engineStatusValue = reportValue(report, "status", "status");
   const engineStatus = typeof engineStatusValue === "string" ? engineStatusValue : "";
   const reportedRejectFiles = safeJsonArray(
@@ -824,7 +873,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   // A template can itself contain .rej files. Keep the status fallback for
   // legacy reports, but distinguish named template files from generated rejects.
   const declaredPaths = reportValue(report, "changedFiles", "changed_files");
-  const reportedPaths = new Set(safeJsonArray(declaredPaths));
+  const reportedPaths = new Set(safeJsonArray(declaredPaths).filter((file) => !retained.has(file)));
   const digest = changedPathsDigest(changedFiles);
   // Fall back to status only for older reports without a changed-file list.
   // The checkout can change both before collection and before publication.

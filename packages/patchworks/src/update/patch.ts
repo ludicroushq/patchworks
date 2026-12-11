@@ -3,6 +3,7 @@ import { copyFile, lstat, mkdir, readdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { pathState } from "../core/filesystem.js";
 import type { GitRunner } from "../core/git.js";
+import type { PatchOwnership } from "./ownership.js";
 
 export type PreparedPatchPath = {
   isGitlink: boolean;
@@ -16,7 +17,8 @@ export type PatchRecovery = {
   mode?: "index" | "reject";
   artifactFiles: string[];
   artifactDirectories: string[];
-  pendingRejects?: Set<string>;
+  pendingRejects: Set<string>;
+  ownership: PatchOwnership;
 };
 
 export type PatchApplicationResult = {
@@ -246,17 +248,13 @@ async function unstageForReview(
   workspace: string,
   preparedPaths: readonly PreparedPatchPath[],
   gitRunner: GitRunner,
+  recovery: PatchRecovery,
 ): Promise<void> {
   const ordinaryPaths = preparedPaths.filter(({ isGitlink }) => !isGitlink);
   for (let index = 0; index < ordinaryPaths.length; index += 200) {
-    await gitRunner([
-      "--literal-pathspecs",
-      "reset",
-      "--quiet",
-      "HEAD",
-      "--",
-      ...ordinaryPaths.slice(index, index + 200).map(({ path: relativePath }) => relativePath),
-    ]);
+    const batch = ordinaryPaths.slice(index, index + 200).map((item) => item.path);
+    await gitRunner(["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", ...batch]);
+    recovery.ownership.recordReset(batch);
   }
   // Keep the pointer deletion staged, but leave the ordinary file replacing it
   // visible to plain git diff, just like any other addition.
@@ -267,6 +265,7 @@ async function unstageForReview(
     await gitRunner(["update-index", "--force-remove", "-z", "--stdin"], {
       input: replacements.join("\0") + "\0",
     });
+    await recovery.ownership.recordIndex(replacements);
   }
   // Adding a directory replacement with intent-to-add would stage the removed children.
   const additions = ordinaryPaths
@@ -299,9 +298,10 @@ async function createConflictArtifacts(
   await copyFile(patchFile, fullPatchPath, constants.COPYFILE_EXCL);
   const fullPatch = path.relative(workspace, fullPatchPath);
   recovery.artifactFiles.push(fullPatch);
+  await recovery.ownership.recordFile(fullPatch);
   const rejectArtifacts: string[] = [];
 
-  for (const relativePath of recovery.pendingRejects ?? []) {
+  for (const relativePath of recovery.pendingRejects) {
     const source = resolveSafePath(workspace, relativePath);
     await assertSafeAncestors(workspace, source);
     const destination = resolveSafePath(
@@ -323,8 +323,10 @@ async function createConflictArtifacts(
     const reject = path.relative(workspace, destination);
     rejectArtifacts.push(reject);
     recovery.artifactFiles.push(reject);
+    await recovery.ownership.recordFile(reject);
     await unlink(source);
-    recovery.pendingRejects?.delete(relativePath);
+    recovery.pendingRejects.delete(relativePath);
+    recovery.ownership.forgetFile(relativePath);
   }
 
   return {
@@ -351,7 +353,8 @@ export async function applyPatch(
     // A failed atomic apply does not own paths that changed since --check.
     await gitRunner(["apply", "--index", ...commonArguments]);
     recovery.mode = "index";
-    await unstageForReview(workspace, preparedPaths, gitRunner);
+    await recovery.ownership.recordApply("index");
+    await unstageForReview(workspace, preparedPaths, gitRunner, recovery);
     for (const prepared of preparedPaths) {
       if (!prepared.replacesDirectory) continue;
       // Check the resulting ignore rules, including changes from this patch.
@@ -431,6 +434,7 @@ export async function applyPatch(
   }
   recovery.mode = "reject";
   const result = await gitRunner(["apply", "--reject", ...commonArguments], { allowFailure: true });
+  await recovery.ownership.recordApply("reject");
   if (result.code === 0) {
     await markNewFilesForReview(
       workspace,
@@ -446,7 +450,6 @@ export async function applyPatch(
     };
   }
 
-  recovery.pendingRejects = new Set();
   for (const reject of rejects) {
     const source = resolveSafePath(workspace, reject);
     await assertSafeAncestors(workspace, source);
@@ -454,6 +457,7 @@ export async function applyPatch(
     if (!state) continue;
     if (!state.isFile()) throw new Error(`Git produced an unsafe reject path: ${reject}`);
     recovery.pendingRejects.add(reject);
+    await recovery.ownership.recordFile(reject);
   }
   if (result.code !== 1) {
     throw new Error(

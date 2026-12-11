@@ -903,8 +903,10 @@ describe("CLI package resolution and execution", () => {
     }
 
     const { env } = updateCall();
-    expect(env["GIT_CONFIG_COUNT"]).toBe("3");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("4");
     expect(env["GIT_CONFIG_KEY_2"]).toBe("http.https://github.com/.extraheader");
+    expect(env["GIT_CONFIG_KEY_3"]).toBe("diff.renames");
+    expect(env["GIT_CONFIG_VALUE_3"]).toBe("false");
   });
 
   it("falls back to the first Git config slot for an invalid inherited count", () => {
@@ -929,7 +931,7 @@ describe("CLI package resolution and execution", () => {
     }
 
     const { env } = updateCall();
-    expect(env["GIT_CONFIG_COUNT"]).toBe("1");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("2");
     expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.com/.extraheader");
   });
 
@@ -948,7 +950,7 @@ describe("CLI package resolution and execution", () => {
     });
 
     const { env } = updateCall();
-    expect(env["GIT_CONFIG_COUNT"]).toBe("1");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("2");
     expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.enterprise.test/.extraheader");
     expect(env["GIT_CONFIG_VALUE_0"]).toContain("basic ");
   });
@@ -973,7 +975,7 @@ describe("CLI package resolution and execution", () => {
       });
 
       const { env } = updateCall();
-      expect(env["GIT_CONFIG_COUNT"]).toBe("2");
+      expect(env["GIT_CONFIG_COUNT"]).toBe("3");
       expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.enterprise.test/.extraheader");
       expect(env["GIT_CONFIG_KEY_1"]).toBe("url.https://github.enterprise.test/.insteadOf");
       expect(env["GIT_CONFIG_VALUE_1"]).toBe(rewriteFrom);

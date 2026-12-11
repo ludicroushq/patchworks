@@ -19,7 +19,7 @@ async function fileIdentity(target: string): Promise<string> {
   }
 }
 
-async function indexEntries(paths: Set<string>, gitRunner: GitRunner) {
+async function indexEntries(gitRunner: GitRunner) {
   const entries = new Map<string, string>();
   // ls-files --stage gives an intent-to-add entry the same object ID as an
   // intentionally staged empty file. Only the latter is a staged change.
@@ -40,42 +40,72 @@ async function indexEntries(paths: Set<string>, gitRunner: GitRunner) {
     const file = records[i + 1];
     const record = records[i];
     if (!record || !file) throw new Error("Incomplete staged Git diff");
-    // A literal Git pathspec can match a subtree, including a staged file
-    // below a deleted gitlink. Protect the parent in that case too.
-    for (let end = file.length; end > 0; end = file.lastIndexOf("/", end - 1)) {
-      const ancestor = file.slice(0, end);
-      if (paths.has(ancestor)) {
-        entries.set(ancestor, (entries.get(ancestor) ?? "") + record + "\0" + file + "\0");
-      }
-    }
+    entries.set(file, record);
   }
   return entries;
 }
 
-export async function capturePatchState(
+function createPatchOwnership(
   workspace: string,
   prepared: readonly PreparedPatchPath[],
-  recovery: PatchRecovery,
   gitRunner: GitRunner,
 ) {
-  const paths = new Set([...prepared.map((item) => item.path), ...recovery.artifactFiles]);
-  const index = await indexEntries(paths, gitRunner);
-  const files = new Map<string, string>();
+  const paths = new Set(prepared.map((item) => item.path));
   const replacements = prepared.filter((item) => item.replacesDirectory);
-  for (const file of paths) {
-    // A replacement now occupies its former children's parent. Never follow
-    // that file (which may be a symlink) while collecting rollback state.
-    if (replacements.some((parent) => file.startsWith(parent.path + "/"))) continue;
+  const files = new Map<string, string>();
+  const index = new Map<string, string>();
+
+  async function recordFile(file: string) {
     const target = resolveSafePath(workspace, file);
     await assertSafeAncestors(workspace, target);
     files.set(file, await fileIdentity(target));
+    paths.add(file);
   }
-  return async (failures: string[]) => {
-    const current = await indexEntries(paths, gitRunner);
-    const changedIndex = new Set<string>();
+
+  function forgetFile(file: string) {
+    paths.delete(file);
+    files.delete(file);
+  }
+
+  async function recordIndex(filesToRecord: Iterable<string>) {
+    const staged = await indexEntries(gitRunner);
+    for (const file of filesToRecord) {
+      const entry = staged.get(file);
+      if (entry) index.set(file, entry);
+      else index.delete(file);
+    }
+  }
+
+  // Once reset succeeds, even a later stage of the identical blob belongs to
+  // the user. Forget each batch immediately so a later batch can fail safely.
+  function recordReset(batch: readonly string[]) {
+    for (const file of batch) index.delete(file);
+  }
+
+  async function recordApply(mode: "index" | "reject") {
+    // Record files immediately after Git writes them, before any fallible
+    // unstaging, ignore checks, or artifact creation.
     for (const file of paths) {
-      if (current.get(file) !== index.get(file)) {
-        changedIndex.add(file);
+      // A replacement now occupies its former children's parent.
+      if (!replacements.some((parent) => file.startsWith(parent.path + "/"))) {
+        await recordFile(file);
+      }
+    }
+    // Worktree-only reject application does not write to the clean index.
+    if (mode === "index" && paths.size) await recordIndex(paths);
+  }
+
+  async function inspect(failures: string[]) {
+    const current = await indexEntries(gitRunner);
+    const changedIndex = new Set<string>();
+    // Unstaging leaves no delta from HEAD. Protect only new or different
+    // stages, including children a literal parent pathspec could restore.
+    for (const [file, record] of current) {
+      if (index.get(file) === record) continue;
+      for (let end = file.length; end > 0; end = file.lastIndexOf("/", end - 1)) {
+        const ancestor = file.slice(0, end);
+        if (!paths.has(ancestor)) continue;
+        changedIndex.add(ancestor);
         failures.push(`Preserved a later index change at ${file}`);
       }
     }
@@ -100,6 +130,26 @@ export async function capturePatchState(
         if (file.startsWith(parent.path + "/")) preserved.add(file);
       }
     }
-    return { preserved, changedIndex };
+    const indexOnly = new Set(
+      [...preserved].filter((file) => current.has(file) && !changedIndex.has(file)),
+    );
+    return { preserved, changedIndex, indexOnly };
+  }
+
+  return { recordApply, recordFile, forgetFile, recordIndex, recordReset, inspect };
+}
+
+export type PatchOwnership = ReturnType<typeof createPatchOwnership>;
+
+export function createPatchRecovery(
+  workspace: string,
+  prepared: readonly PreparedPatchPath[],
+  gitRunner: GitRunner,
+): PatchRecovery {
+  return {
+    artifactFiles: [],
+    artifactDirectories: [],
+    pendingRejects: new Set(),
+    ownership: createPatchOwnership(workspace, prepared, gitRunner),
   };
 }

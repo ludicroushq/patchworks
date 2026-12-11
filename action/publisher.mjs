@@ -6,8 +6,10 @@ import {
   changedPathsDigest,
   createUpdatePull,
   ensureNoOpenPull,
+  indexChanges,
   isCommitSha,
   isRejectArtifact,
+  removedGitlinkDirectories,
   verifyPublishSnapshot,
 } from "./runtime.mjs";
 
@@ -67,21 +69,6 @@ function checkoutUrl(serverUrl, repository, origin) {
   return url.href;
 }
 
-/** @param {string} rawDiff */
-function indexChanges(rawDiff) {
-  const records = rawDiff.split("\0");
-  const changes = [];
-  for (let index = 0; index < records.length - 1; index += 2) {
-    const [oldMode, newMode] = records[index]?.slice(1).split(" ") ?? [];
-    const path = records[index + 1];
-    if (!path || !oldMode || !newMode) {
-      throw new Error("Unable to parse the prepared Git index");
-    }
-    changes.push({ oldMode, newMode, path });
-  }
-  return changes;
-}
-
 /**
  * @param {string} workspace
  * @param {string[]} untracked
@@ -89,10 +76,9 @@ function indexChanges(rawDiff) {
  */
 function directoryReplacements(workspace, untracked, changes) {
   const directories = new Set();
-  const removedGitlinks = new Set();
-  for (const { oldMode, newMode, path } of changes) {
+  const removedGitlinks = removedGitlinkDirectories(changes);
+  for (const { newMode, path } of changes) {
     if (newMode !== "000000") continue;
-    if (oldMode === "160000") removedGitlinks.add(`${path}/`);
     for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
       const directory = path.slice(0, slash);
       if (directories.has(directory)) break;

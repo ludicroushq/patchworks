@@ -352,4 +352,50 @@ describe("update transaction ownership", () => {
     expect(await git(project, "ls-files", "--others", "--exclude-standard")).toBe("unstaged");
     expect(await readFile(join(project, "unstaged"), "utf8")).toBe("user content\n");
   });
+
+  it.each(["reset", "add", "reject"])(
+    "preserves later changes when %s fails during preparation",
+    async (phase) => {
+      const { project, template } = repos;
+      if (phase === "reject") await conflict();
+      else {
+        await writeFile(join(template, "hello.txt"), "template edit\n");
+        await writeFile(join(template, "added.txt"), "generated\n");
+        await commitAll(template, "template edit and addition");
+      }
+      const runner = createGitRunner(project);
+      await expect(
+        runPatchworksUpdate({
+          workspace: project,
+          gitRunner: async (args, opts) => {
+            if (phase === "reset" ? args.includes("reset") : args.includes("--intent-to-add")) {
+              await writeFile(join(project, "hello.txt"), "later user changes\n");
+              await writeFile(join(project, "added.txt"), "staged by user\n");
+              await git(project, "add", "--", "added.txt");
+              throw new Error("failed during preparation");
+            }
+            return runner(args, opts);
+          },
+        }),
+      ).rejects.toThrow("failed during preparation");
+      expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("later user changes\n");
+      expect(await git(project, "show", ":added.txt")).toBe("staged by user");
+      expect(await git(project, "diff", "--cached", "--name-only")).toBe("added.txt");
+      expect(await git(project, "diff", "--name-only")).toBe("hello.txt");
+      await expect(access(join(project, ".patchworks-rejects"))).rejects.toThrow("ENOENT");
+    },
+  );
+
+  it("preserves an explicit later stage even if the bytes match the prepared update", async () => {
+    const { template, project } = repos;
+    await writeFile(join(template, "hello.txt"), "tracked update\n");
+    await writeFile(join(template, "added.txt"), "new file\n");
+    await commitAll(template, "update and add");
+    await failAfterApply(async () => {
+      await git(project, "add", "--", "hello.txt", "added.txt");
+    });
+    expect(await git(project, "show", ":hello.txt")).toBe("tracked update");
+    expect(await git(project, "show", ":added.txt")).toBe("new file");
+    expect(await git(project, "diff", "--name-only")).toBe("");
+  });
 });
