@@ -22,14 +22,21 @@ describe("update lock ownership", () => {
     await fs.rm(project, { recursive: true, force: true });
   });
 
+  it("retries acquisition if the previous owner released between open and inspection", async () => {
+    // The path disappeared after the exclusive open reported EEXIST.
+    vi.mocked(fs.open).mockRejectedValueOnce(Object.assign(new Error("busy"), { code: "EEXIST" }));
+    expect(await (await acquire()).release()).toEqual([]);
+    await expect(fs.stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("does not remove the winner's fresh lock when a stale observation arrives late", async () => {
     await fs.writeFile(lock, "stale");
     await fs.utimes(lock, 1, 1);
-    const stale = await fs.stat(lock);
+    const stale = await fs.lstat(lock);
     const winner = await acquire();
     const token = await fs.readFile(lock, "utf8");
     // The second process's first stat started before the winner reclaimed the lock.
-    vi.mocked(fs.stat).mockResolvedValueOnce(stale);
+    vi.mocked(fs.lstat).mockResolvedValueOnce(stale);
     await expect(acquire()).rejects.toThrow("Another Patchworks update");
     expect(await fs.readFile(lock, "utf8")).toBe(token);
     expect(await winner.release()).toEqual([]);

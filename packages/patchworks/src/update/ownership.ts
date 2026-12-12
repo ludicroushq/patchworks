@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { copyFile, lstat } from "node:fs/promises";
+import { copyFile, lstat, readlink } from "node:fs/promises";
 import path from "node:path";
 import { isErrnoException, pathState } from "../core/filesystem.js";
 import { DIFF_ARGS } from "../core/git.js";
@@ -21,7 +21,7 @@ async function fileIdentity(target: string): Promise<string> {
   }
 }
 
-async function indexEntries(gitRunner: GitRunner) {
+async function indexEntries(gitRunner: GitRunner, indexFile?: string) {
   const entries = new Map<string, string>();
   // ls-files --stage gives an intent-to-add entry the same object ID as an
   // intentionally staged empty file. Only the latter is a staged change.
@@ -35,7 +35,7 @@ async function indexEntries(gitRunner: GitRunner) {
       "--no-renames",
       "-z",
     ],
-    { output: "paths" },
+    { output: "paths", ...(indexFile ? { indexFile } : {}) },
   );
   const records = stdout.split("\0");
   for (let i = 0; i < records.length - 1; i += 2) {
@@ -56,6 +56,7 @@ function createPatchOwnership(
   const replacements = prepared.filter((item) => item.replacesDirectory);
   const files = new Map<string, string>();
   const index = new Map<string, string>();
+  const before = new Map<string, string>();
 
   async function recordFile(file: string) {
     const target = resolveSafePath(workspace, file);
@@ -88,10 +89,14 @@ function createPatchOwnership(
     // Record files immediately after Git writes them, before any fallible
     // unstaging, ignore checks, or artifact creation.
     for (const file of paths) {
-      // A replacement now occupies its former children's parent.
-      if (!replacements.some((parent) => file.startsWith(parent.path + "/"))) {
-        await recordFile(file);
+      // A failed apply can leave the old directory, or replace it before
+      // failing on a later path. Only inspect children while it is a directory.
+      const parent = replacements.find((item) => file.startsWith(item.path + "/"));
+      if (parent) {
+        const target = resolveSafePath(workspace, parent.path);
+        if (mode !== "partial" || !(await pathState(target))?.isDirectory()) continue;
       }
+      await recordFile(file);
     }
     // Worktree-only reject application does not write to the clean index.
     if (mode === "index" && paths.size) await recordIndex(paths);
@@ -99,7 +104,7 @@ function createPatchOwnership(
 
   // Git can truncate a file before its required smudge filter fails. Restoring
   // from HEAD would invoke that same filter, so retain its exact checkout bytes.
-  async function saveFilteredFiles(directory: string) {
+  async function snapshotBeforeApply(directory: string) {
     const originals = new Map<string, string>();
     if (!prepared.length) return originals;
     const { stdout } = await gitRunner(["check-attr", "-z", "--stdin", "filter"], {
@@ -113,9 +118,10 @@ function createPatchOwnership(
       if (!item || fields[3 * offset] !== item.path || fields[3 * offset + 1] !== "filter") {
         throw new Error("Unable to read Git filter attributes");
       }
-      if (!item.wasTracked || filter === "unspecified" || filter === "unset") continue;
       const target = resolveSafePath(workspace, item.path);
       await assertSafeAncestors(workspace, target);
+      before.set(item.path, await fileIdentity(target));
+      if (!item.wasTracked || filter === "unspecified" || filter === "unset") continue;
       if (!(await pathState(target))?.isFile()) continue;
       const backup = path.join(directory, `original-${offset}`);
       await copyFile(target, backup, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
@@ -124,38 +130,57 @@ function createPatchOwnership(
     return originals;
   }
 
-  // Git removes old paths before writing new ones. A failed filter can leave
-  // complete postimages, its own empty file, and missing files later in the
-  // patch. Reconstruct the intended index privately to recognize those writes.
+  // Git can remove old paths before a write fails. Start with no permission to
+  // roll back any file, even if reconstructing the expected index also fails.
+  let partialWrites: Set<string> | undefined;
   const unexpected = new Set<string>();
   async function recordPartialApply(
     directory: string,
     args: readonly string[],
     diagnostic: string,
   ) {
+    partialWrites = new Set();
     await recordApply("partial");
-    const indexFile = path.join(directory, "expected-index");
-    await gitRunner(["read-tree", "HEAD"], { indexFile });
-    await gitRunner(["apply", "--cached", ...args], { indexFile });
-    const options = { indexFile, output: "paths" } as const;
-    const changed = await gitRunner([...DIFF_ARGS, "--no-renames", "--name-only", "-z"], options);
-    const removed = await gitRunner(
-      [...DIFF_ARGS, "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z"],
-      options,
-    );
-    // A worktree diff against the private index cannot see untracked files
-    // that arose at deleted paths. Do not claim those either.
-    const candidates = new Set([...changed.stdout.split("\0"), ...removed.stdout.split("\0")]);
-    for (const file of files.keys()) {
-      if (!candidates.has(file)) continue;
+    for (const [file, identity] of files) {
+      if (identity === before.get(file)) continue;
+      if (identity === "missing") {
+        partialWrites.add(file);
+        continue;
+      }
       const target = resolveSafePath(workspace, file);
-      await assertSafeAncestors(workspace, target);
       const state = await pathState(target);
-      if (!state) continue;
-      if (state.isFile() && !state.size && diagnostic.includes(`fatal: ${file}: smudge filter `)) {
+      if (state?.isFile() && !state.size && diagnostic.includes(`fatal: ${file}: smudge filter `)) {
+        partialWrites.add(file);
         continue;
       }
       unexpected.add(file);
+    }
+    if (!unexpected.size) return;
+
+    // A working-tree diff runs clean filters, which may themselves be broken.
+    // Only unmodified patch output is safe to remove. Keep other local bytes.
+    const indexFile = path.join(directory, "expected-index");
+    await gitRunner(["read-tree", "HEAD"], { indexFile });
+    await gitRunner(["apply", "--cached", ...args], { indexFile });
+    const expected = await indexEntries(gitRunner, indexFile);
+    for (const file of unexpected) {
+      const entry = expected.get(file)?.split(" ");
+      if (!entry) continue;
+      const target = resolveSafePath(workspace, file);
+      await assertSafeAncestors(workspace, target);
+      const state = await pathState(target);
+      let hash;
+      if (state?.isFile() && (entry[1] === "100644" || entry[1] === "100755")) {
+        hash = await gitRunner(["hash-object", "--no-filters", "--", file]);
+      } else if (state?.isSymbolicLink() && entry[1] === "120000") {
+        hash = await gitRunner(["hash-object", "--stdin"], {
+          input: await readlink(target, { encoding: "buffer" }),
+        });
+      }
+      if (hash && hash.stdout.trim() === entry[3]) {
+        partialWrites.add(file);
+        unexpected.delete(file);
+      }
     }
   }
 
@@ -198,6 +223,15 @@ function createPatchOwnership(
         if (file.startsWith(parent.path + "/")) preserved.add(file);
       }
     }
+    if (partialWrites) {
+      for (const file of paths) {
+        if (partialWrites.has(file)) continue;
+        // A verified replacement removed the former children in the same
+        // operation. Restoring them is safe after removing the replacement.
+        const parent = replacements.find((item) => file.startsWith(item.path + "/"));
+        if (!parent || !partialWrites.has(parent.path)) preserved.add(file);
+      }
+    }
     const indexOnly = new Set(
       [...preserved].filter((file) => current.has(file) && !changedIndex.has(file)),
     );
@@ -205,7 +239,7 @@ function createPatchOwnership(
   }
 
   return {
-    saveFilteredFiles,
+    snapshotBeforeApply,
     recordPartialApply,
     recordApply,
     recordFile,

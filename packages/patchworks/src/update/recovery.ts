@@ -8,7 +8,6 @@ import {
   readdir,
   rm,
   rmdir,
-  stat,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -56,7 +55,9 @@ async function reclaimStaleLock(lockPath: string): Promise<void> {
     // A contender may have finished recovery since the initial stat.
     const current = await pathState(lockPath);
     if (!current) return;
-    if (Date.now() - Number(current.mtimeMs) <= LOCK_MAX_AGE_MS) throw lockBusy(lockPath);
+    if (!current.isFile() || Date.now() - Number(current.mtimeMs) <= LOCK_MAX_AGE_MS) {
+      throw lockBusy(lockPath);
+    }
     await unlink(lockPath);
   } finally {
     await rmdir(claim);
@@ -69,7 +70,10 @@ async function openRunLock(lockPath: string) {
       return await open(lockPath, "wx", 0o600);
     } catch (error) {
       if (!isErrnoException(error) || error.code !== "EEXIST") throw error;
-      if (attempt > 0 || Date.now() - (await stat(lockPath)).mtimeMs <= LOCK_MAX_AGE_MS) {
+      if (attempt > 0) throw lockBusy(lockPath, error);
+      const current = await pathState(lockPath);
+      if (!current) continue;
+      if (!current.isFile() || Date.now() - Number(current.mtimeMs) <= LOCK_MAX_AGE_MS) {
         throw lockBusy(lockPath, error);
       }
       await reclaimStaleLock(lockPath);

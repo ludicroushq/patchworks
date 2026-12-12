@@ -352,19 +352,26 @@ export async function applyPatch(
 
   if (check.code === 0) {
     const directory = path.dirname(patchFile);
-    const originals = await recovery.ownership.saveFilteredFiles(directory);
+    const originals = await recovery.ownership.snapshotBeforeApply(directory);
     const result = await gitRunner(["apply", "--index", ...commonArguments], {
       allowFailure: true,
     });
     if (result.code !== 0) {
-      // A mismatch since --check belongs to the editor, not Patchworks.
-      // A fatal smudge failure, however, occurs while Git is writing files.
-      if (result.code === 128 && result.stderr.includes(": smudge filter ")) {
-        await recovery.ownership.recordPartialApply(directory, commonArguments, result.stderr);
+      const message = `Git could not apply the template patch. ${result.stderr.trim()}`;
+      // A fatal write or index error can occur after Git removed old files.
+      // Keep the original diagnostic if inspecting those writes also fails.
+      if (result.code === 128) {
         recovery.filteredOriginals = originals;
         recovery.mode = "partial";
+        try {
+          await recovery.ownership.recordPartialApply(directory, commonArguments, result.stderr);
+        } catch (cause) {
+          throw new Error(`${message}\nCould not verify all partial writes: ${String(cause)}`, {
+            cause,
+          });
+        }
       }
-      throw new Error(`Git could not apply the template patch. ${result.stderr.trim()}`);
+      throw new Error(message);
     }
     recovery.mode = "index";
     await recovery.ownership.recordApply("index");

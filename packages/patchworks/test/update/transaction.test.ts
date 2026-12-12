@@ -1,4 +1,4 @@
-import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createGitRunner } from "../../src/core/git.js";
@@ -47,6 +47,13 @@ describe("update transaction ownership", () => {
     expect(await readFile(join(project, ".patchworks.json"), "utf8")).toBe(
       (await git(project, "show", "HEAD:.patchworks.json")) + "\n",
     );
+  }
+
+  async function failCheckoutFilter(project: string, clean = "cat") {
+    await writeFile(join(project, ".git", "info", "attributes"), "hello.txt filter=fixture\n");
+    await git(project, "config", "filter.fixture.clean", clean);
+    await git(project, "config", "filter.fixture.smudge", "false");
+    await git(project, "config", "filter.fixture.required", "true");
   }
 
   async function conflict() {
@@ -267,12 +274,114 @@ describe("update transaction ownership", () => {
     expect(await readFile(join(project, "later.txt"), "utf8")).toBe("new tail\n");
   });
 
+  it.skipIf(process.getuid?.() === 0 || process.platform === "win32")(
+    "restores a partially written patch when Git cannot create a file, then retries",
+    async () => {
+      const { project, template } = repos;
+      await writeFile(join(template, "a.txt"), "addition\n");
+      await mkdir(join(template, "blocked"));
+      await writeFile(join(template, "blocked/new.txt"), "cannot write\n");
+      await writeFile(join(template, "hello.txt"), "updated\n");
+      const next = await commitAll(template, "add files and change hello");
+      const blocked = join(project, "blocked");
+      await mkdir(blocked, { mode: 0o555 });
+      try {
+        await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(
+          /blocked\/new.txt/,
+        );
+        await expectUnchanged();
+        expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("version one\n");
+        expect(await readdir(blocked)).toEqual([]);
+      } finally {
+        await chmod(blocked, 0o755);
+      }
+      await expect(runPatchworksUpdate({ workspace: project })).resolves.toMatchObject({
+        status: "updated",
+        nextCommit: next,
+      });
+    },
+  );
+
+  it("leaves the checkout alone if Git could not acquire its index lock", async () => {
+    const { project, template } = repos;
+    await writeFile(join(template, "hello.txt"), "updated\n");
+    await commitAll(template, "change hello");
+    const lock = join(project, ".git", "index.lock");
+    const run = createGitRunner(project);
+    const operations: string[] = [];
+    await expect(
+      runPatchworksUpdate({
+        workspace: project,
+        gitRunner: async (args, options) => {
+          if (args[0] === "apply" && args[1] === "--index") await writeFile(lock, "busy");
+          if (options?.indexFile || args.includes("restore")) operations.push(args.join(" "));
+          return run(args, options);
+        },
+      }),
+    ).rejects.toThrow(/index\.lock/);
+    expect(operations).toEqual([]);
+    expect(await readFile(lock, "utf8")).toBe("busy");
+    await rm(lock);
+    await expectUnchanged();
+  });
+
+  it("restores other files even if a required filter also refuses to clean the truncated file", async () => {
+    const { project, template } = repos;
+    await failCheckoutFilter(project, "grep .");
+    await writeFile(join(template, "added.txt"), "added\n");
+    await writeFile(join(template, "hello.txt"), "updated\n");
+    await commitAll(template, "change hello and add file");
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(/smudge filter/);
+    expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("version one\n");
+    await expectUnchanged();
+  });
+
+  it("restores a directory replaced before a filtered write fails", async () => {
+    const { project, template } = repos;
+    await Promise.all(
+      [template, project].map(async (repo) => {
+        await mkdir(join(repo, "assets"));
+        await writeFile(join(repo, "assets/original"), "original\n");
+      }),
+    );
+    const current = await commitAll(template, "original directory");
+    await writePatchworksConfig(project, template, current);
+    await commitAll(project, "track directory");
+    await failCheckoutFilter(project);
+    await rm(join(template, "assets"), { recursive: true });
+    await writeFile(join(template, "assets"), "file\n");
+    await symlink("assets", join(template, "copy"));
+    await writeFile(join(template, "hello.txt"), "updated\n");
+    await commitAll(template, "replace directory, add link, update filtered file");
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(/smudge filter/);
+    expect(await readFile(join(project, "assets/original"), "utf8")).toBe("original\n");
+    await expectUnchanged();
+  });
+
+  it("restores known losses and keeps unverified files when the recovery index cannot be written", async () => {
+    const { project, template } = repos;
+    await failCheckoutFilter(project);
+    await writeFile(join(template, "added.txt"), "addition\n");
+    await writeFile(join(template, "hello.txt"), "updated\n");
+    await commitAll(template, "apply before filter error");
+    const realGit = createGitRunner(project);
+    await expect(
+      runPatchworksUpdate({
+        workspace: project,
+        gitRunner: async (args, options) => {
+          if (args[0] === "read-tree" && options?.indexFile) throw new Error("disk full");
+          return realGit(args, options);
+        },
+      }),
+    ).rejects.toThrow(/smudge filter[\s\S]*disk full[\s\S]*Preserved.+added\.txt/);
+    expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("version one\n");
+    expect(await readFile(join(project, "added.txt"), "utf8")).toBe("addition\n");
+    expect(await git(project, "status", "--porcelain")).toBe("?? added.txt");
+  });
+
   it("preserves edits made beside a failed filtered write", async () => {
     const { project, template } = repos;
-    await writeFile(join(project, ".git", "info", "attributes"), "hello.txt filter=fixture\n");
-    await git(project, "config", "filter.fixture.clean", "cat");
-    await git(project, "config", "filter.fixture.smudge", "false");
-    await git(project, "config", "filter.fixture.required", "true");
+    await failCheckoutFilter(project);
     await writeFile(join(template, "a.txt"), "created\n");
     await writeFile(join(template, "b.txt"), "created\n");
     await writeFile(join(template, "hello.txt"), "updated\n");

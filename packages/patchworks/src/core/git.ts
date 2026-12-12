@@ -12,7 +12,7 @@ export type CommandResult = {
 type RunOptions = {
   allowFailure?: boolean;
   indexFile?: string;
-  input?: string;
+  input?: string | Buffer;
   maxOutputBytes?: number;
   output?: "buffer" | "paths";
 };
@@ -22,7 +22,7 @@ export type GitRunner = (args: readonly string[], options?: RunOptions) => Promi
 type GitProcessOptions = {
   cwd: string;
   env?: NodeJS.ProcessEnv;
-  stdin: "ignore" | { input: string | undefined };
+  stdin: "ignore" | { input: string | Buffer | undefined };
   maxOutputBytes?: number;
 };
 
