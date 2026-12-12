@@ -90,6 +90,16 @@ export async function verifyComposite(
   fixtureRoot: string,
 ): Promise<void> {
   const action = parseAction(await readFile(join(repositoryRoot, "action.yml"), "utf8"));
+  const mise = Bun.TOML.parse(await readFile(join(repositoryRoot, "mise.toml"), "utf8"));
+  assert.ok(isRecord(mise), "Expected a mise configuration");
+  const tools = mise["tools"];
+  assert.ok(isRecord(tools) && typeof tools["node"] === "string");
+  const setupNode = action.runs.steps.find((step) => step.uses?.startsWith("actions/setup-node@"));
+  assert.equal(
+    setupNode?.with?.["node-version"],
+    tools["node"],
+    "Action and mise Node pins differ",
+  );
   await mkdir(fixtureRoot, { recursive: true });
   const root = await realpath(fixtureRoot);
   const environment = await createEnvironment(root);
@@ -106,6 +116,10 @@ export async function verifyComposite(
       await verify(fixture, async (attempt = "initial") => {
         const result = await runComposite(action, resolve(repositoryRoot), resolve(tarball), {
           directory: join(directory, attempt),
+          afterUpdateFiles:
+            options.change === "late-edit" ? { "sample.txt": "unrelated local edit\n" } : {},
+          checkoutFiles: fixture.checkoutFiles,
+          populatedGitlink: fixture.populatedGitlink,
           env: fixture.env,
           apiUrl: fixture.apiUrl,
           remote: fixture.remote,
@@ -165,13 +179,69 @@ export async function verifyComposite(
     assert.equal(await fixture.readRef(), head);
   });
 
-  for (const change of ["gitlink-update", "gitlink-delete", "gitlink-replace"] as const) {
+  await scenario(
+    "transient-open-pull-read",
+    { change: "clean", token: defaultToken, failFirstOpenPullRead: true },
+    async (fixture, execute) => {
+      await checkPublication(fixture, await execute());
+      assert.deepEqual(fixture.requests, [
+        "pulls:open",
+        "pulls:open",
+        "branch",
+        "pulls:open",
+        "branch",
+        "pulls:open",
+        "create pull",
+      ]);
+    },
+  );
+
+  await scenario(
+    "late-edit",
+    { change: "late-edit", token: defaultToken },
+    async (fixture, execute) => {
+      const result = await execute();
+      failed(result, "patchworks", /CLI report/);
+      assert.equal(
+        await readFile(join(result.workspace, "sample.txt"), "utf8"),
+        "unrelated local edit\n",
+      );
+      assert.equal(await readFile(join(result.workspace, "upstream.txt"), "utf8"), "upstream\n");
+      await checkNoPublication(fixture);
+    },
+  );
+
+  await scenario(
+    "unignore-reject",
+    { change: "unignore-reject", token: defaultToken },
+    async (fixture, execute) => {
+      const result = await execute();
+      failed(result, "patchworks", /CLI report/);
+      assert.equal(await readFile(join(result.workspace, "local.rej"), "utf8"), "local content\n");
+      await checkNoPublication(fixture);
+    },
+  );
+
+  for (const change of [
+    "directory-replace",
+    "gitlink-file",
+    "gitlink-update",
+    "gitlink-delete",
+    "gitlink-delete-populated",
+    "gitlink-replace",
+  ] as const) {
     await scenario(change, { change, token: defaultToken }, async (fixture, execute) => {
       const result = await execute();
       const { head } = await checkPublication(fixture, result);
       assert.equal(result.outputs["engine-status"], "updated");
+      assert.equal(result.outputs["has-rejects"], "false");
       const templateTree = await git(fixture.template, fixture.env, "ls-tree", "-rz", fixture.next);
       const publishedTree = await git(fixture.remote, fixture.env, "ls-tree", "-rz", head);
+      if (fixture.populatedGitlink) {
+        const retained = join(result.workspace, fixture.populatedGitlink.path);
+        assert.equal(await readFile(join(retained, "dependency.txt"), "utf8"), "version one\n");
+        assert.equal(await git(retained, fixture.env, "status", "--porcelain"), "");
+      }
       assert.deepEqual(
         publishedTree.split("\0").filter((entry) => !entry.endsWith("\t.patchworks.json")),
         templateTree.split("\0"),
@@ -211,23 +281,23 @@ export async function verifyComposite(
     },
   );
 
-  await scenario(
-    "workflow-permission",
-    { change: "workflow", token: defaultToken },
-    async (fixture, execute) => {
+  for (const change of ["workflow", "workflow-rename"] as const) {
+    const name = change === "workflow" ? "workflow-permission" : change;
+    await scenario(name, { change, token: defaultToken }, async (fixture, execute) => {
       const result = await execute();
       failed(result, "Check workflow update permissions", /GITHUB_TOKEN cannot push/);
       assert.equal(result.outputs["workflow-changes"], "true");
       assert.equal(result.outputs["workflow-files"], workflowFile);
       assert.equal(result.outputs["workflow-files-json"], JSON.stringify([workflowFile]));
       assert.deepEqual(fixture.requests, ["pulls:open", "branch"]);
+      const destination = change === "workflow" ? workflowFile : "retired.txt";
       assert.equal(
-        await readFile(join(result.workspace, workflowFile), "utf8"),
+        await readFile(join(result.workspace, destination), "utf8"),
         "name: Fixture workflow\non: [push]\n",
       );
       await checkNoPublication(fixture);
-    },
-  );
+    });
+  }
 
   await scenario(
     "interrupted-creation",

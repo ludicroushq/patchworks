@@ -135,6 +135,7 @@ export default defineConfig({
       // Check ancestors in order and don't run parallel writes to Git's index or refs.
       files: [
         "packages/patchworks/src/create/control-files.ts",
+        "packages/patchworks/src/update/ownership.ts",
         "packages/patchworks/src/update/patch.ts",
         "packages/patchworks/src/update/recovery.ts",
       ],

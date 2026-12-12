@@ -17,11 +17,18 @@ type FixtureOptions = {
     | "clean"
     | "conflict"
     | "workflow"
+    | "workflow-rename"
+    | "late-edit"
+    | "unignore-reject"
+    | "directory-replace"
+    | "gitlink-file"
     | "gitlink-update"
     | "gitlink-delete"
+    | "gitlink-delete-populated"
     | "gitlink-replace";
   token: string;
   race?: "absent" | "existing";
+  failFirstOpenPullRead?: boolean;
   pullCreationFailure?: "before-create" | "after-create";
 };
 
@@ -70,6 +77,7 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
   const project = join(root, "project");
   const remote = join(root, "project.git");
   const transportLog = join(root, "transport.jsonl");
+  const checkoutFiles: Record<string, string> = {};
   await writeFile(transportLog, "");
   await Promise.all(
     [template, project].map(async (directory) => {
@@ -78,7 +86,26 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
     }),
   );
 
-  if (options.change.startsWith("gitlink-")) {
+  async function addWorkflow(directory: string) {
+    await mkdir(join(directory, ".github", "workflows"), { recursive: true });
+    await writeFile(join(directory, workflowFile), "name: Fixture workflow\non: [push]\n");
+  }
+
+  if (options.change === "workflow-rename") {
+    await Promise.all([template, project].map(addWorkflow));
+  } else if (options.change === "unignore-reject") {
+    checkoutFiles["local.rej"] = "local content\n";
+    await Promise.all(
+      [template, project].map((directory) => writeFile(join(directory, ".gitignore"), "*.rej\n")),
+    );
+  } else if (options.change === "directory-replace") {
+    await Promise.all(
+      [template, project].map(async (directory) => {
+        await mkdir(join(directory, "item", "nested"), { recursive: true });
+        await writeFile(join(directory, "item", "nested", "child"), "original\n");
+      }),
+    );
+  } else if (options.change.startsWith("gitlink-")) {
     const dependency = join(root, "dependency");
     await mkdir(dependency);
     await git(dependency, env, "init", "--initial-branch", base);
@@ -103,17 +130,32 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
   const current = await commit(template, env, "Initial fixture template");
   let next = current;
   if (options.change === "workflow") {
-    await mkdir(join(template, ".github", "workflows"), { recursive: true });
-    await writeFile(join(template, workflowFile), "name: Fixture workflow\non: [push]\n");
+    await addWorkflow(template);
+  } else if (options.change === "workflow-rename") {
+    await git(template, env, "mv", workflowFile, "retired.txt");
+  } else if (options.change === "late-edit") {
+    await writeFile(join(template, "upstream.txt"), "upstream\n");
+  } else if (options.change === "unignore-reject") {
+    await writeFile(join(template, ".gitignore"), "*.log\n");
+  } else if (options.change === "directory-replace") {
+    await rm(join(template, "item"), { recursive: true });
+    await writeFile(join(template, "item"), "replacement\n");
+    await writeFile(join(template, "fixture.rej"), "ordinary template data\n");
   } else if (options.change === "gitlink-update") {
     const dependency = join(root, "dependency");
     await writeFile(join(dependency, "dependency.txt"), "version two\n");
     const pointer = await commit(dependency, env, "Updated dependency");
     await git(template, env, "update-index", "--cacheinfo", `160000,${pointer},${gitlink}`);
-  } else if (options.change === "gitlink-delete" || options.change === "gitlink-replace") {
+  } else if (
+    options.change === "gitlink-delete" ||
+    options.change === "gitlink-delete-populated" ||
+    options.change === "gitlink-replace" ||
+    options.change === "gitlink-file"
+  ) {
     await git(template, env, "update-index", "--force-remove", "--", gitlink);
     const target = join(template, gitlink);
     await rm(target, { recursive: true });
+    if (options.change === "gitlink-file") await writeFile(target, "replaced pointer\n");
     if (options.change === "gitlink-replace") {
       await mkdir(join(target, "nested"), { recursive: true });
       await writeFile(join(target, "child.txt"), "first replacement\n");
@@ -171,6 +213,7 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
   const pulls: PullRequest[] = [];
   const apiErrors: unknown[] = [];
   const requests: string[] = [];
+  let failOpenPullRead = options.failFirstOpenPullRead;
   let openPull: object | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -198,7 +241,13 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
           } else {
             requests.push(`pulls:${state}`);
           }
-          if (state === "open") return Response.json(openPull ? [openPull] : []);
+          if (state === "open") {
+            if (failOpenPullRead) {
+              failOpenPullRead = false;
+              return Response.json({ message: "Service Unavailable" }, { status: 503 });
+            }
+            return Response.json(openPull ? [openPull] : []);
+          }
           assert.equal(state, "closed");
           return Response.json(
             mergedHead ? [{ merged_at: "2026-01-01T00:00:00Z", head: { sha: mergedHead } }] : [],
@@ -244,6 +293,11 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
 
   return {
     env: fixtureEnv,
+    checkoutFiles,
+    populatedGitlink:
+      options.change === "gitlink-delete-populated"
+        ? { path: gitlink, repository: join(root, "dependency") }
+        : undefined,
     remote,
     template,
     baseCommit,

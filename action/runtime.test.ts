@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import type {
   SpawnSyncOptions,
   SpawnSyncOptionsWithBufferEncoding,
   SpawnSyncOptionsWithStringEncoding,
   SpawnSyncReturns,
 } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { Mock } from "vitest";
 import { describe, expect, it, vi } from "vitest";
@@ -527,16 +529,58 @@ describe("preflight", () => {
     expect(result.message).toContain("invalid pull-request history");
   });
 
-  it("fails closed when it cannot determine whether an update PR exists", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () => response(403, { message: "Forbidden" }));
-    const result = await preflight({
-      ...base,
-      customToken: false,
-      fetchImpl,
-    });
+  it.each([
+    [401, {}],
+    [403, {}],
+    [404, {}],
+    [429, {}],
+    [503, { "retry-after": "30" }],
+    [502, { "x-ratelimit-remaining": "0" }],
+  ] as const)(
+    "does not retry a restricted or permanent lookup failure (%i, %j)",
+    async (status, headers) => {
+      const fetchImpl = vi.fn<typeof fetch>(async () =>
+        response(status, { message: "Unavailable" }, headers),
+      );
+      const result = await preflight({
+        ...base,
+        customToken: false,
+        fetchImpl,
+      });
 
+      expect(result.blocked).toBe(true);
+      expect(result.message).toContain("would not overwrite human conflict resolutions");
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("still skips checkout if a transient lookup failure hid an open PR", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }))
+      .mockResolvedValueOnce(response(200, [{ html_url: "https://github.test/pull/1" }]));
+    const result = await preflight({ ...base, customToken: true, fetchImpl });
+    expect(result.outputs.status).toBe("pull-request-open");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchCall(fetchImpl, 1).url.href).toBe(fetchCall(fetchImpl, 0).url.href);
+  });
+
+  it("spends at most one extra request across the entire preflight, including history pages", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(200, { object: { sha: "b".repeat(40) } }))
+      .mockResolvedValueOnce(response(502, {}))
+      .mockResolvedValueOnce(
+        response(200, [], { Link: '<https://api.github.test/pulls?page=2>; rel="next"' }),
+      )
+      .mockResolvedValueOnce(response(504, {}));
+    const result = await preflight({ ...base, customToken: true, fetchImpl });
     expect(result.blocked).toBe(true);
-    expect(result.message).toContain("would not overwrite human conflict resolutions");
+    expect(result.message).toContain("504");
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+    expect(fetchCall(fetchImpl, 2).url.href).toBe(fetchCall(fetchImpl, 3).url.href);
+    expect(fetchCall(fetchImpl, 4).url.searchParams.get("page")).toBe("2");
   });
 
   it("includes non-Error lookup failures without exposing a stack", async () => {
@@ -555,6 +599,7 @@ describe("preflight", () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(500, { message: "Unavailable" }))
       .mockResolvedValueOnce(response(500, { message: "Unavailable" }));
     const result = await preflight({
       ...base,
@@ -564,6 +609,7 @@ describe("preflight", () => {
 
     expect(result.blocked).toBe(true);
     expect(result.message).toContain("could not determine whether update branch");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(result.message).toContain("orphaned or human commits");
   });
 
@@ -760,10 +806,12 @@ describe("publish guard", () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(503, { message: "Unavailable" }))
       .mockResolvedValueOnce(response(503, { message: "Unavailable" }));
     await expect(guardPublish({ ...options, fetchImpl })).rejects.toThrow(
       "GitHub API request failed (503)",
     );
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -903,8 +951,10 @@ describe("CLI package resolution and execution", () => {
     }
 
     const { env } = updateCall();
-    expect(env["GIT_CONFIG_COUNT"]).toBe("3");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("4");
     expect(env["GIT_CONFIG_KEY_2"]).toBe("http.https://github.com/.extraheader");
+    expect(env["GIT_CONFIG_KEY_3"]).toBe("diff.renames");
+    expect(env["GIT_CONFIG_VALUE_3"]).toBe("false");
   });
 
   it("falls back to the first Git config slot for an invalid inherited count", () => {
@@ -929,7 +979,7 @@ describe("CLI package resolution and execution", () => {
     }
 
     const { env } = updateCall();
-    expect(env["GIT_CONFIG_COUNT"]).toBe("1");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("2");
     expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.com/.extraheader");
   });
 
@@ -948,7 +998,7 @@ describe("CLI package resolution and execution", () => {
     });
 
     const { env } = updateCall();
-    expect(env["GIT_CONFIG_COUNT"]).toBe("1");
+    expect(env["GIT_CONFIG_COUNT"]).toBe("2");
     expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.enterprise.test/.extraheader");
     expect(env["GIT_CONFIG_VALUE_0"]).toContain("basic ");
   });
@@ -973,7 +1023,7 @@ describe("CLI package resolution and execution", () => {
       });
 
       const { env } = updateCall();
-      expect(env["GIT_CONFIG_COUNT"]).toBe("2");
+      expect(env["GIT_CONFIG_COUNT"]).toBe("3");
       expect(env["GIT_CONFIG_KEY_0"]).toBe("http.https://github.enterprise.test/.extraheader");
       expect(env["GIT_CONFIG_KEY_1"]).toBe("url.https://github.enterprise.test/.insteadOf");
       expect(env["GIT_CONFIG_VALUE_1"]).toBe(rewriteFrom);
@@ -1126,7 +1176,14 @@ describe("git status parsing", () => {
     ]);
     expect(calls).toHaveBeenCalledWith(
       "git",
-      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--ignore-submodules=none",
+      ],
       { cwd: "/workspace", encoding: "utf8" },
     );
   });
@@ -1201,6 +1258,56 @@ describe("report collection", () => {
     expect(result.outputs.pr_body).toContain("## Metadata");
     expect(result.summary).toContain("Reject artifacts: 2");
     expect(result.summary).toContain(".patchworks-rejects/<commit>/");
+  });
+
+  it("keeps an older CLI's conflict signal without telling people to delete template data", ({
+    onTestFinished,
+  }) => {
+    const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
+    onTestFinished(() => {
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const workspace = join(directory, "checkout");
+    const output = join(directory, "output");
+    const summary = join(directory, "summary");
+    const reportPath = join(directory, "report.json");
+    execFileSync("git", ["init", "-q", workspace]);
+    writeFileSync(join(workspace, "fixture.rej"), "template data\n");
+    execFileSync("git", ["add", "--force", "--intent-to-add", "fixture.rej"], { cwd: workspace });
+    writeFileSync(
+      reportPath,
+      JSON.stringify({
+        changedFiles: ["fixture.rej"],
+        commitMessage: "Patchworks update",
+        hadConflicts: true,
+        prBody:
+          "## Rejects\n\n- `fixture.rej`\n\nResolve every reject artifact and remove it before merging.",
+        prTitle: "Update template",
+        rejectFiles: ["fixture.rej"],
+        status: "conflicts",
+      }),
+    );
+    const entrypoint = fileURLToPath(new URL("./entrypoint.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [entrypoint, "collect"], {
+      cwd: workspace,
+      encoding: "utf8",
+      env: {
+        PATH: process.env["PATH"],
+        GITHUB_OUTPUT: output,
+        GITHUB_STEP_SUMMARY: summary,
+        PATCHWORKS_REPORT: reportPath,
+        PATCHWORKS_WORKSPACE: workspace,
+      },
+    });
+    expect(result.status).toBe(0);
+    const outputs = readFileSync(output, "utf8");
+    expect(outputs).toMatch(/\nstatus<<[^\n]+\nconflicts\n/);
+    expect(outputs).toContain("- `fixture.rej`");
+    expect(result.stderr).toContain("::warning title=Patchworks::");
+    for (const text of [outputs, readFileSync(summary, "utf8"), result.stderr]) {
+      expect(text).toContain("Keep files that belong to the template");
+      expect(text).not.toContain("remove every legacy");
+    }
   });
 
   it("honors engine conflict state when an artifact is absent from git status", () => {

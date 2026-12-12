@@ -230,6 +230,12 @@ async function verifyCreateAndUpdate(executable: string, directory: string) {
     "Packed CLI create did not preserve the template tree",
   );
 
+  const bytes = Buffer.from("café\n", "latin1");
+  await mkdir(join(template, "folder"));
+  await writeFile(join(template, "folder", "note.txt"), bytes);
+  await git(template, "add", "folder/note.txt");
+  await git(project, "config", "diff.noprefix", "true");
+  await git(project, "config", "color.ui", "always");
   await writeFile(sample, "version two\n");
   await git(template, "commit", "-am", "Update the template");
   const nextCommit = await git(template, "rev-parse", "HEAD");
@@ -240,6 +246,10 @@ async function verifyCreateAndUpdate(executable: string, directory: string) {
     });
   await update();
   await verifyReport(report, "updated", nextCommit);
+  invariant(
+    (await readFile(join(project, "folder", "note.txt"))).equals(bytes),
+    "Packed CLI changed the bytes or path of a non-UTF-8 file",
+  );
   invariant(
     (await readFile(join(project, "sample.txt"), "utf8")) === "version two\n",
     "Packed CLI update did not apply the template diff",
@@ -259,21 +269,23 @@ async function verifyCreateAndUpdate(executable: string, directory: string) {
     "A dirty-tree rerun changed the prepared update",
   );
 
-  await git(project, "add", "--", "sample.txt", ".patchworks.json");
-  await git(
-    project,
-    "-c",
-    "user.name=Patchworks Smoke Test",
-    "-c",
-    "user.email=smoke@patchworks.invalid",
-    "-c",
-    "commit.gpgsign=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "commit",
-    "-m",
-    "Review prepared update",
-  );
+  await git(project, "add", "--", "sample.txt", ".patchworks.json", "folder/note.txt");
+  const commitProject = (message: string) =>
+    git(
+      project,
+      "-c",
+      "user.name=Patchworks Smoke Test",
+      "-c",
+      "user.email=smoke@patchworks.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "commit",
+      "-am",
+      message,
+    );
+  await commitProject("Review prepared update");
   await update();
   await verifyReport(report, "up-to-date", nextCommit);
   invariant(
@@ -283,6 +295,21 @@ async function verifyCreateAndUpdate(executable: string, directory: string) {
   invariant(
     (await git(project, "for-each-ref", "refs/patchworks")) === "",
     "Packed CLI left temporary template refs behind",
+  );
+
+  await writeFile(sample, bytes);
+  await git(template, "commit", "-am", "Edit the same template line");
+  const conflict = await git(template, "rev-parse", "HEAD");
+  await writeFile(join(project, "sample.txt"), "local edit\n");
+  await commitProject("Customize the same line");
+  await update();
+  await verifyReport(report, "conflicts", conflict);
+  const rejectDirectory = join(project, ".patchworks-rejects", conflict);
+  invariant(
+    (await readFile(join(rejectDirectory, "template.patch"))).includes(bytes) &&
+      (await readFile(join(rejectDirectory, "files", "sample.txt.rej"))).includes(bytes) &&
+      (await readFile(join(project, "sample.txt"), "utf8")) === "local edit\n",
+    "Packed CLI lost the local line or rejected template bytes",
   );
 }
 
@@ -312,7 +339,8 @@ async function verifyConsumer(
   const installCommand =
     manager === "npm"
       ? ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
-      : ["bun", "install", "--ignore-scripts"];
+      : // A mise shim resolved from the temporary consumer has no project pins.
+        [process.execPath, "install", "--ignore-scripts"];
   await run(installCommand, directory);
 
   const executable = join(directory, "node_modules", ".bin", "patchworks");

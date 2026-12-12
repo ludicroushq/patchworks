@@ -170,6 +170,9 @@ export async function runComposite(
   tarball: string,
   options: {
     directory: string;
+    afterUpdateFiles: Record<string, string>;
+    checkoutFiles: Record<string, string>;
+    populatedGitlink: { path: string; repository: string } | undefined;
     remote: string;
     apiUrl: string;
     token: string;
@@ -224,7 +227,8 @@ export async function runComposite(
       if (step.uses.startsWith("actions/setup-node@")) {
         const { code, stdout } = await run(["node", "--version"], workspace, env);
         assert.equal(code, 0, "Failed to resolve the fixture's Node.js version");
-        assert.equal(stdout.trim().split(".")[0], `v${inputs["node-version"]}`);
+        // The Action pin is checked against mise. Allow newer local patches of that major.
+        assert.equal(stdout.trim().split(".")[0], `v${inputs["node-version"]?.split(".")[0]}`);
       } else if (step.uses.startsWith("actions/checkout@")) {
         assert.equal(inputs["fetch-depth"], "0", "Checkout fixture clones full history");
         assert.equal(
@@ -237,6 +241,15 @@ export async function runComposite(
         assert.ok(ref, "Composite checkout needs a base branch");
         await git(workspace, env, "clone", "--no-local", "--branch", ref, options.remote, ".");
         await git(workspace, env, "remote", "set-url", "origin", originUrl);
+        if (options.populatedGitlink) {
+          const { repository: dependency, path } = options.populatedGitlink;
+          await git(workspace, env, "clone", "--no-local", dependency, path);
+        }
+        await Promise.all(
+          Object.entries(options.checkoutFiles).map(([path, contents]) =>
+            writeFile(join(workspace, path), contents),
+          ),
+        );
       } else {
         assert.fail(`Unsupported external composite step: ${step.uses}`);
       }
@@ -262,6 +275,13 @@ export async function runComposite(
         GITHUB_WORKSPACE: workspace,
       },
     );
+    if (step.id === "update" && result.code === 0) {
+      await Promise.all(
+        Object.entries(options.afterUpdateFiles).map(([path, contents]) =>
+          writeFile(join(workspace, path), contents),
+        ),
+      );
+    }
     if (step.id) {
       steps[step.id] = { outputs: readOutputs(await readFile(outputFile, "utf8")) };
     }

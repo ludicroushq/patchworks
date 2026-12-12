@@ -92,7 +92,7 @@ runs:
     - name: Set up Node.js
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
       with:
-        node-version: 24
+        node-version: 24.24.0
 
     - name: Check Patchworks pull request and branch safety
       id: preflight
@@ -166,6 +166,7 @@ runs:
         PATCHWORKS_COMMIT_MESSAGE: ${{ steps.patchworks.outputs.commit_message }}
         PATCHWORKS_COMMITTER: ${{ inputs.committer || format('{0} <{1}+{0}@users.noreply.github.com>', github.actor, github.actor_id) }}
         PATCHWORKS_EXPECTED_BRANCH: ${{ steps.preflight.outputs.branch_snapshot }}
+        PATCHWORKS_EXPECTED_PATHS_DIGEST: ${{ steps.patchworks.outputs.changed_paths_digest }}
         PATCHWORKS_PR_BODY: ${{ steps.patchworks.outputs.pr_body }}
         PATCHWORKS_PR_TITLE: ${{ steps.patchworks.outputs.pr_title }}
         PATCHWORKS_REJECT_FILES_JSON: ${{ steps.patchworks.outputs.reject_files_json }}

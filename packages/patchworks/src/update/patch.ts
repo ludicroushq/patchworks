@@ -1,20 +1,25 @@
 import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, readdir, rename } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { pathState } from "../core/filesystem.js";
 import type { GitRunner } from "../core/git.js";
+import type { PatchOwnership } from "./ownership.js";
 
 export type PreparedPatchPath = {
   isGitlink: boolean;
   path: string;
   replacesDirectory?: true;
+  replacesGitlink?: true;
   wasTracked: boolean;
 };
 
 export type PatchRecovery = {
-  mode?: "index" | "reject";
+  mode?: "index" | "reject" | "partial";
+  filteredOriginals?: Map<string, string>;
   artifactFiles: string[];
   artifactDirectories: string[];
+  pendingRejects: Set<string>;
+  ownership: PatchOwnership;
 };
 
 export type PatchApplicationResult = {
@@ -37,7 +42,11 @@ export function resolveSafePath(workspace: string, relativePath: string): string
   return resolved;
 }
 
-export async function assertSafeAncestors(workspace: string, filePath: string): Promise<void> {
+export async function assertSafeAncestors(
+  workspace: string,
+  filePath: string,
+  missing?: Set<string>,
+): Promise<void> {
   const relative = path.relative(workspace, path.dirname(filePath));
   if (!relative || relative === ".") {
     return;
@@ -48,6 +57,13 @@ export async function assertSafeAncestors(workspace: string, filePath: string): 
     current = path.join(current, component);
     const state = await pathState(current);
     if (!state) {
+      if (missing) {
+        let directory = path.dirname(filePath);
+        while (directory !== path.dirname(current)) {
+          missing.add(path.relative(workspace, directory));
+          directory = path.dirname(directory);
+        }
+      }
       return;
     }
     if (state.isSymbolicLink() || !state.isDirectory()) {
@@ -92,12 +108,43 @@ async function directoryContainsOnlyPatchedFiles(
   return true;
 }
 
+export async function trackedPatchPaths(gitRunner: GitRunner, relativePath: string) {
+  const tracked = await gitRunner(
+    ["--literal-pathspecs", "ls-files", "-v", "-z", "--", relativePath],
+    { output: "paths" },
+  );
+  const paths = new Set<string>();
+  for (const record of tracked.stdout.split("\0")) {
+    if (!record) continue;
+    // -v marks skip-worktree entries S and assume-unchanged entries lowercase.
+    // Neither status nor later rollback can reliably account for hidden edits.
+    const name = record.slice(2);
+    if (!record.startsWith("H ")) {
+      throw new Error(
+        `Cannot update ${name} safely. Clear skip-worktree or assume-unchanged and review local changes before retrying.`,
+      );
+    }
+    paths.add(name);
+  }
+  return paths;
+}
+
 export async function preparePatchPaths(
   workspace: string,
   patchPaths: readonly string[],
   nextCommit: string,
   gitRunner: GitRunner,
-  gitlinkPaths: ReadonlySet<string> = new Set(),
+  {
+    gitlinkPaths = new Set(),
+    removedPaths = new Set(),
+    replacedGitlinks = new Set(),
+    missingDirectories,
+  }: {
+    gitlinkPaths?: ReadonlySet<string>;
+    removedPaths?: ReadonlySet<string>;
+    replacedGitlinks?: ReadonlySet<string>;
+    missingDirectories?: Set<string>;
+  } = {},
 ): Promise<PreparedPatchPath[]> {
   await assertConflictDestination(workspace, nextCommit);
   const prepared: PreparedPatchPath[] = [];
@@ -105,11 +152,39 @@ export async function preparePatchPaths(
   const paths = new Set(patchPaths);
   for (const relativePath of paths) {
     const target = resolveSafePath(workspace, relativePath);
-    await assertSafeAncestors(workspace, target);
+    if (relativePath === ".patchworks-rejects" || relativePath.startsWith(".patchworks-rejects/")) {
+      throw new Error(
+        `Template path ${relativePath} is reserved for Patchworks conflict artifacts.`,
+      );
+    }
+    for (
+      let slash = relativePath.indexOf("/");
+      slash >= 0;
+      slash = relativePath.indexOf("/", slash + 1)
+    ) {
+      const parent = relativePath.slice(0, slash);
+      if (removedPaths.has(parent) && !gitlinkPaths.has(parent)) {
+        throw new Error(
+          `Cannot prepare the file-to-directory replacement at ${parent} without staging the removed file. Split the template change into separate deletion and addition commits.`,
+        );
+      }
+    }
+    await assertSafeAncestors(workspace, target, missingDirectories);
     const targetState = await pathState(target);
-    const tracked = await gitRunner(["--literal-pathspecs", "ls-files", "-z", "--", relativePath]);
-    const trackedPaths = new Set(tracked.stdout.split("\0").filter(Boolean));
+    const trackedPaths = await trackedPatchPaths(gitRunner, relativePath);
     const wasTracked = trackedPaths.has(relativePath);
+    if (
+      wasTracked &&
+      gitlinkPaths.has(relativePath) &&
+      targetState?.isDirectory() &&
+      (replacedGitlinks.has(relativePath) ||
+        patchPaths.some((child) => child.startsWith(relativePath + "/"))) &&
+      (await readdir(target)).length > 0
+    ) {
+      throw new Error(
+        `Refusing to replace populated gitlink ${relativePath}. Preserve its checkout elsewhere before retrying.`,
+      );
+    }
     const replacesDirectory =
       !wasTracked &&
       targetState?.isDirectory() &&
@@ -134,6 +209,7 @@ export async function preparePatchPaths(
     prepared.push({
       isGitlink: gitlinkPaths.has(relativePath),
       path: relativePath,
+      ...(replacedGitlinks.has(relativePath) ? { replacesGitlink: true as const } : {}),
       ...(replacesDirectory ? { replacesDirectory: true as const } : {}),
       wasTracked,
     });
@@ -173,34 +249,36 @@ async function unstageForReview(
   workspace: string,
   preparedPaths: readonly PreparedPatchPath[],
   gitRunner: GitRunner,
+  recovery: PatchRecovery,
 ): Promise<void> {
   const ordinaryPaths = preparedPaths.filter(({ isGitlink }) => !isGitlink);
   for (let index = 0; index < ordinaryPaths.length; index += 200) {
-    await gitRunner([
-      "--literal-pathspecs",
-      "reset",
-      "--mixed",
-      "--quiet",
-      "HEAD",
-      "--",
-      ...ordinaryPaths.slice(index, index + 200).map(({ path: relativePath }) => relativePath),
-    ]);
+    const batch = ordinaryPaths.slice(index, index + 200).map((item) => item.path);
+    await gitRunner(["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", ...batch]);
+    recovery.ownership.recordReset(batch);
   }
-  // Adding a replacement with intent-to-add would stage the removed children.
-  await markNewFilesForReview(
-    workspace,
-    ordinaryPaths
-      .filter(({ wasTracked, replacesDirectory }) => !wasTracked && !replacesDirectory)
-      .map(({ path: relativePath }) => relativePath),
-    gitRunner,
-  );
+  // Keep the pointer deletion staged, but leave the ordinary file replacing it
+  // visible to plain git diff, just like any other addition.
+  const replacements = preparedPaths
+    .filter((item) => item.replacesGitlink)
+    .map((item) => item.path);
+  if (replacements.length) {
+    await gitRunner(["update-index", "--force-remove", "-z", "--stdin"], {
+      input: replacements.join("\0") + "\0",
+    });
+    await recovery.ownership.recordIndex(replacements);
+  }
+  // Adding a directory replacement with intent-to-add would stage the removed children.
+  const additions = ordinaryPaths
+    .filter(({ wasTracked, replacesDirectory }) => !wasTracked && !replacesDirectory)
+    .map((item) => item.path);
+  await markNewFilesForReview(workspace, [...additions, ...replacements], gitRunner);
 }
 
 async function createConflictArtifacts(
   workspace: string,
   patchFile: string,
   commit: string,
-  preparedPaths: readonly PreparedPatchPath[],
   recovery: PatchRecovery,
 ): Promise<{ fullPatch: string; rejectArtifacts: string[] }> {
   const base = path.join(workspace, ".patchworks-rejects");
@@ -221,22 +299,15 @@ async function createConflictArtifacts(
   await copyFile(patchFile, fullPatchPath, constants.COPYFILE_EXCL);
   const fullPatch = path.relative(workspace, fullPatchPath);
   recovery.artifactFiles.push(fullPatch);
+  await recovery.ownership.recordFile(fullPatch);
   const rejectArtifacts: string[] = [];
 
-  for (const prepared of preparedPaths) {
-    const source = `${resolveSafePath(workspace, prepared.path)}.rej`;
+  for (const relativePath of recovery.pendingRejects) {
+    const source = resolveSafePath(workspace, relativePath);
     await assertSafeAncestors(workspace, source);
-    const sourceState = await pathState(source);
-    if (!sourceState) {
-      continue;
-    }
-    if (sourceState.isSymbolicLink() || !sourceState.isFile()) {
-      throw new Error(`Git produced an unsafe reject path: ${prepared.path}.rej`);
-    }
-
     const destination = resolveSafePath(
       workspace,
-      path.join(".patchworks-rejects", commit, "files", `${prepared.path}.rej`),
+      path.join(".patchworks-rejects", commit, "files", relativePath),
     );
     await assertSafeAncestors(workspace, destination);
     const parent = path.dirname(destination);
@@ -249,10 +320,14 @@ async function createConflictArtifacts(
       }
       recovery.artifactDirectories.push(path.relative(workspace, firstCreated));
     }
-    await rename(source, destination);
+    await copyFile(source, destination, constants.COPYFILE_EXCL);
     const reject = path.relative(workspace, destination);
     rejectArtifacts.push(reject);
     recovery.artifactFiles.push(reject);
+    await recovery.ownership.recordFile(reject);
+    await unlink(source);
+    recovery.pendingRejects.delete(relativePath);
+    recovery.ownership.forgetFile(relativePath);
   }
 
   return {
@@ -270,15 +345,37 @@ export async function applyPatch(
   recovery: PatchRecovery,
 ): Promise<PatchApplicationResult> {
   const replacement = preparedPaths.find(({ replacesDirectory }) => replacesDirectory);
-  const commonArguments = ["--binary", "--whitespace=nowarn", patchFile];
+  const commonArguments = ["--binary", "--no-ignore-whitespace", "--whitespace=nowarn", patchFile];
   const check = await gitRunner(["apply", "--check", "--index", ...commonArguments], {
     allowFailure: true,
   });
 
   if (check.code === 0) {
+    const directory = path.dirname(patchFile);
+    const originals = await recovery.ownership.snapshotBeforeApply(directory);
+    const result = await gitRunner(["apply", "--index", ...commonArguments], {
+      allowFailure: true,
+    });
+    if (result.code !== 0) {
+      const message = `Git could not apply the template patch. ${result.stderr.trim()}`;
+      // A fatal write or index error can occur after Git removed old files.
+      // Keep the original diagnostic if inspecting those writes also fails.
+      if (result.code === 128) {
+        recovery.filteredOriginals = originals;
+        recovery.mode = "partial";
+        try {
+          await recovery.ownership.recordPartialApply(directory, commonArguments, result.stderr);
+        } catch (cause) {
+          throw new Error(`${message}\nCould not verify all partial writes: ${String(cause)}`, {
+            cause,
+          });
+        }
+      }
+      throw new Error(message);
+    }
     recovery.mode = "index";
-    await gitRunner(["apply", "--index", ...commonArguments]);
-    await unstageForReview(workspace, preparedPaths, gitRunner);
+    await recovery.ownership.recordApply("index");
+    await unstageForReview(workspace, preparedPaths, gitRunner, recovery);
     for (const prepared of preparedPaths) {
       if (!prepared.replacesDirectory) continue;
       // Check the resulting ignore rules, including changes from this patch.
@@ -301,6 +398,9 @@ export async function applyPatch(
     };
   }
 
+  if (check.code !== 1) {
+    throw new Error(`Git could not check the template patch. ${check.stderr.trim()}`);
+  }
   const reverseCheck = await gitRunner(
     ["apply", "--check", "--reverse", "--index", ...commonArguments],
     { allowFailure: true },
@@ -313,16 +413,50 @@ export async function applyPatch(
     };
   }
 
+  if (reverseCheck.code !== 1) {
+    throw new Error(
+      `Git could not reverse-check the template patch. ${reverseCheck.stderr.trim()}`,
+    );
+  }
+
   // Reject mode can partially remove files before a directory replacement fails.
   if (replacement) {
     throw new Error(
       `Cannot safely apply the directory-to-file replacement at ${replacement.path}. Resolve the patch conflict before retrying.`,
     );
   }
+  const gitlink = preparedPaths.find(({ isGitlink }) => isGitlink);
+  if (gitlink) {
+    // Worktree-only apply ignores pointer changes. Never advance past one.
+    throw new Error(
+      `Cannot safely apply an update containing gitlink ${gitlink.path} with rejected changes. Resolve the conflicting changes before retrying.\n${check.stderr.trim()}`,
+    );
+  }
+  const rejects = new Set(preparedPaths.map((prepared) => `${prepared.path}.rej`));
+  for (const prepared of preparedPaths) {
+    let candidate = prepared.path;
+    while (candidate !== ".") {
+      if (rejects.has(candidate)) {
+        throw new Error(
+          `Template path ${prepared.path} conflicts with Git reject path ${candidate}. Resolve the patch conflict before retrying.`,
+        );
+      }
+      candidate = path.posix.dirname(candidate);
+    }
+  }
+  // A concurrent editor may have created a sibling since preflight. Git's
+  // --reject is not atomic and would overwrite it without asking.
+  for (const reject of rejects) {
+    const target = resolveSafePath(workspace, reject);
+    await assertSafeAncestors(workspace, target);
+    if (await pathState(target)) {
+      throw new Error(`Reject path ${reject} appeared during the update. Preserving it.`);
+    }
+  }
   recovery.mode = "reject";
   const result = await gitRunner(["apply", "--reject", ...commonArguments], { allowFailure: true });
-  const hasGitlink = preparedPaths.some(({ isGitlink }) => isGitlink);
-  if (result.code === 0 && !hasGitlink) {
+  await recovery.ownership.recordApply("reject");
+  if (result.code === 0) {
     await markNewFilesForReview(
       workspace,
       preparedPaths
@@ -337,13 +471,21 @@ export async function applyPatch(
     };
   }
 
-  const artifacts = await createConflictArtifacts(
-    workspace,
-    patchFile,
-    nextCommit,
-    preparedPaths,
-    recovery,
-  );
+  for (const reject of rejects) {
+    const source = resolveSafePath(workspace, reject);
+    await assertSafeAncestors(workspace, source);
+    const state = await pathState(source);
+    if (!state) continue;
+    if (!state.isFile()) throw new Error(`Git produced an unsafe reject path: ${reject}`);
+    recovery.pendingRejects.add(reject);
+    await recovery.ownership.recordFile(reject);
+  }
+  if (result.code !== 1) {
+    throw new Error(
+      `Git could not apply the template patch (exit ${result.code}). ${result.stderr.trim()}`,
+    );
+  }
+  const artifacts = await createConflictArtifacts(workspace, patchFile, nextCommit, recovery);
   await markNewFilesForReview(
     workspace,
     [

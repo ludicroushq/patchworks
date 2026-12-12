@@ -3,10 +3,13 @@ import { copyFileSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  changedPathsDigest,
   createUpdatePull,
   ensureNoOpenPull,
+  indexChanges,
   isCommitSha,
   isRejectArtifact,
+  removedGitlinkDirectories,
   verifyPublishSnapshot,
 } from "./runtime.mjs";
 
@@ -66,51 +69,54 @@ function checkoutUrl(serverUrl, repository, origin) {
   return url.href;
 }
 
-/** @param {string} rawDiff */
-function stagedGitlinks(rawDiff) {
-  const records = rawDiff.split("\0");
-  const gitlinks = [];
-  const removed = [];
+/**
+ * @param {string} workspace
+ * @param {string[]} untracked
+ * @param {ReturnType<typeof indexChanges>} changes
+ */
+function directoryReplacements(workspace, untracked, changes) {
   const directories = new Set();
-  for (let index = 0; index < records.length - 1; index += 2) {
-    const [oldMode, newMode] = records[index]?.slice(1).split(" ") ?? [];
-    const path = records[index + 1];
-    if (!path || !newMode) continue;
-
-    if (newMode === "160000") gitlinks.push(path);
-    if (newMode === "000000") {
-      if (oldMode === "160000") removed.push(path);
-      continue;
-    }
-
+  const removedGitlinks = removedGitlinkDirectories(changes);
+  for (const { newMode, path } of changes) {
+    if (newMode !== "000000") continue;
     for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
       const directory = path.slice(0, slash);
       if (directories.has(directory)) break;
       directories.add(directory);
     }
   }
-
-  // Do not resurrect a deleted submodule checkout. A replaced gitlink can
-  // have intent-to-add children, which must be included in the published tree.
-  return [...gitlinks, ...removed.filter((path) => !directories.has(path))].map(
-    (path) => `:(exclude,literal)${path}`,
-  );
+  const replacements = [];
+  for (const path of untracked) {
+    // A retained submodule checkout is listed with a trailing slash. Leave it alone.
+    if (removedGitlinks.has(path)) continue;
+    // The CLI cannot mark a directory replacement intent-to-add without staging
+    // its deleted children. Only the exact replacement leaf may be untracked.
+    if (directories.has(path)) {
+      const state = lstatSync(join(workspace, path));
+      if (state.isFile() || state.isSymbolicLink()) {
+        replacements.push(path);
+        continue;
+      }
+    }
+    throw new Error(
+      `Unexpected untracked file ${JSON.stringify(path)}. Review the checkout and ignore rules before rerunning Patchworks.`,
+    );
+  }
+  return replacements;
 }
 
-/** @param {string[]} paths @param {string} workspace */
-function rejectPathspecs(paths, workspace) {
-  return paths
-    .filter((path) => {
-      if (
-        !isRejectArtifact(path) ||
-        path.includes("\0") ||
-        path.split(/[\\/]/).some((segment) => !segment || segment === "." || segment === "..")
-      ) {
-        throw new Error("Patchworks reported an invalid reject artifact path");
-      }
-      return lstatSync(join(workspace, path), { throwIfNoEntry: false })?.isFile();
-    })
-    .map((path) => `:(literal)${path}`);
+/** @param {string[]} paths @param {ReturnType<typeof indexChanges>} changes */
+function verifyRejects(paths, changes) {
+  const files = new Set(
+    changes.filter(({ newMode }) => newMode.startsWith("100")).map(({ path }) => path),
+  );
+  for (const path of paths) {
+    if (!isRejectArtifact(path) || !files.has(path)) {
+      throw new Error(
+        `Patchworks reported an invalid or missing reject artifact: ${JSON.stringify(path)}`,
+      );
+    }
+  }
 }
 
 /** @param {string} output @param {string} ref */
@@ -129,7 +135,7 @@ function errorDetail(error, secrets) {
 /**
  * @param {import("./runtime.mjs").PublishContext & {
  *   author: string, base: string, body: string, commitMessage: string, committer: string,
- *   expectedBranch: string, rejectFiles: string[], serverUrl: string, spawn?: typeof spawnSync,
+ *   expectedBranch: string, expectedPathsDigest?: string, rejectFiles: string[], serverUrl: string, spawn?: typeof spawnSync,
  *   title: string, workspace: string,
  * }} options
  */
@@ -192,27 +198,51 @@ export async function publishUpdate(options) {
     const stagingEnv = { ...env, GIT_INDEX_FILE: publishIndex };
     /** @param {string[]} args @param {string} [input] */
     const stage = (args, input) => git(workspace, stagingEnv, spawn, args, input);
-    const gitlinks = stagedGitlinks(
-      stage([
-        "diff",
-        "--cached",
-        "--raw",
-        "--no-renames",
-        "--ignore-submodules=none",
-        "--ita-visible-in-index",
-        "-z",
-        baseSha,
-      ]),
-    );
+    const changes = () =>
+      indexChanges(
+        stage([
+          "diff",
+          "--cached",
+          "--raw",
+          "--no-color",
+          "--no-renames",
+          "--ignore-submodules=none",
+          "--ita-visible-in-index",
+          "-z",
+          baseSha,
+        ]),
+      );
+    // Preserve every gitlink in the prepared index. A checkout can have an
+    // older (or newer) dependency HEAD, even for an unchanged pointer.
+    const gitlinks = stage(["ls-files", "--stage", "-z"])
+      .split("\0")
+      .filter((record) => record.startsWith("160000 "))
+      .map((record) => `:(exclude,literal)${record.slice(record.indexOf("\t") + 1)}`);
+    // The CLI marks new files, including ignored files and conflict artifacts,
+    // intent-to-add. Updating the copied index leaves unrelated local files out.
     stage(
-      ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+      ["add", "-u", "--pathspec-from-file=-", "--pathspec-file-nul"],
       [".", ...gitlinks, ""].join("\0"),
     );
-    const rejects = rejectPathspecs(rejectFiles, workspace);
-    if (rejects.length > 0) {
-      stage(
-        ["add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        [...rejects, ""].join("\0"),
+    const untracked = stage(["ls-files", "--others", "--exclude-standard", "-z"])
+      .split("\0")
+      .filter(Boolean);
+    if (untracked.length > 0) {
+      const replacements = directoryReplacements(workspace, untracked, changes());
+      if (replacements.length > 0) {
+        stage(["update-index", "--add", "-z", "--stdin"], [...replacements, ""].join("\0"));
+      }
+    }
+    // A .rej suffix alone does not establish that the CLI prepared the file.
+    const prepared = changes();
+    verifyRejects(rejectFiles, prepared);
+    // Bind the published path set to what the workflow permission guard saw.
+    if (
+      options.expectedPathsDigest !== undefined &&
+      changedPathsDigest(prepared.map(({ path }) => path)) !== options.expectedPathsDigest
+    ) {
+      throw new Error(
+        "Prepared paths changed after collecting the Patchworks report. Review the checkout and rerun.",
       );
     }
     const tree = stage(["write-tree"]);

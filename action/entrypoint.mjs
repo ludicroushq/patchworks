@@ -75,11 +75,7 @@ async function main() {
       });
       writeCommandFile(GITHUB_OUTPUT, result.outputs);
       appendSummary(GITHUB_STEP_SUMMARY, result.summary);
-      if (result.outputs.had_conflicts === "true") {
-        writeWarning(
-          "Patchworks produced reject artifacts. Resolve and remove every legacy .rej file and the current .patchworks-rejects/<commit>/ artifact tree before merging the pull request.",
-        );
-      }
+      if (result.warning) writeWarning(result.warning);
       return;
     }
 
@@ -113,6 +109,7 @@ async function main() {
         PATCHWORKS_COMMIT_MESSAGE,
         PATCHWORKS_COMMITTER,
         PATCHWORKS_EXPECTED_BRANCH,
+        PATCHWORKS_EXPECTED_PATHS_DIGEST,
         PATCHWORKS_REJECT_FILES_JSON,
         PATCHWORKS_SERVER_URL,
         PATCHWORKS_PR_TITLE,
@@ -126,6 +123,7 @@ async function main() {
         commitMessage: PATCHWORKS_COMMIT_MESSAGE || "",
         committer: PATCHWORKS_COMMITTER || "",
         expectedBranch: PATCHWORKS_EXPECTED_BRANCH || "",
+        expectedPathsDigest: PATCHWORKS_EXPECTED_PATHS_DIGEST || "",
         rejectFiles: parseWorkflowFiles(PATCHWORKS_REJECT_FILES_JSON || "[]"),
         serverUrl: PATCHWORKS_SERVER_URL || "https://github.com",
         title: PATCHWORKS_PR_TITLE || "",

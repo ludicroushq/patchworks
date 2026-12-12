@@ -24,7 +24,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { version as packageVersion } from "../../package.json";
 import { createCommand } from "../../src/commands/create.js";
-import { buildPatchworksWorkflow } from "../../src/create/control-files.js";
+import {
+  assertControlPathsAvailable,
+  buildPatchworksWorkflow,
+} from "../../src/create/control-files.js";
 import { prepareDestination, promoteRepository } from "../../src/create/destination.js";
 import { createPatchworksCommitEnv } from "../../src/create/git.js";
 import { createRepository } from "../../src/create/index.js";
@@ -521,6 +524,37 @@ describe("creating repositories", () => {
       "Local Creator <creator@example.com> / Local Creator <creator@example.com>",
       "Local Creator <creator@example.com> / Local Creator <creator@example.com>",
     ]);
+  });
+
+  it.each([
+    [".patchworks.json", "already contains"],
+    [".github/workflows/patchworks.yaml", "already contains"],
+    [".github", "must be a directory"],
+    [".github/workflows", "must be a directory"],
+  ])("protects an untracked %s created after checkout", async (file, diagnostic) => {
+    const staging = path.join(temporaryRoot, "staging");
+    await initializeRepository(staging);
+    await writeFile(path.join(staging, "README"), "template\n");
+    await commitAll(staging);
+    const target = path.join(staging, file);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, "local data\n");
+    await expect(assertControlPathsAvailable(staging, createEnv)).rejects.toThrow(diagnostic);
+    expect(await readFile(target, "utf8")).toBe("local data\n");
+    expect(await git(["diff", "--cached", "--name-only"], staging)).toBe("");
+  });
+
+  it("refuses a workflow directory symlink added after checkout", async () => {
+    const staging = path.join(temporaryRoot, "staging");
+    await initializeRepository(staging);
+    await writeFile(path.join(staging, "README"), "template\n");
+    await commitAll(staging);
+    await mkdir(path.join(staging, ".github"));
+    const outside = path.join(temporaryRoot, "outside");
+    await mkdir(outside);
+    await symlink(outside, path.join(staging, ".github", "workflows"), "dir");
+    await expect(assertControlPathsAvailable(staging, createEnv)).rejects.toThrow("symbolic link");
+    expect(await readdir(outside)).toEqual([]);
   });
 
   it("rejects a template Patchworks config without leaving a destination", async () => {

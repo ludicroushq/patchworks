@@ -52,4 +52,7 @@ jobs:
         run: |
           node --version
           node -e "if (process.versions.node !== '18.20.8') throw new Error('Expected Node.js 18.20.8')"
-          bun tooling/package-artifacts.ts --cli-only
+          # Use mise's Bun without putting its development Node ahead of setup-node.
+          bun_bin="$(mise which bun)"
+          test "bun@$("$bun_bin" --version)" = "$(node -p 'require("./package.json").packageManager')"
+          "$bun_bin" tooling/package-artifacts.ts --cli-only

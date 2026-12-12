@@ -29,12 +29,15 @@ async function repositoryRoot(
   const candidateRunner = createGitRunner(candidate);
   const result = await candidateRunner(["rev-parse", "--show-toplevel"], {
     allowFailure: true,
+    output: "paths",
   });
-  if (result.code !== 0 || !result.stdout.trim()) {
+  // Git terminates this single path with LF. Spaces and CR belong to the path.
+  const root = result.stdout.replace(/\n$/, "");
+  if (result.code !== 0 || !root) {
     throw new Error(`Patchworks must run inside a Git working tree (started from ${candidate})`);
   }
 
-  const workspace = await realpath(result.stdout.trim());
+  const workspace = await realpath(root);
   return { workspace, gitRunner: createGitRunner(workspace) };
 }
 
@@ -79,7 +82,14 @@ export async function runPatchworksUpdate(
       const patch = await buildUpdatePatch(gitRunner, update);
       const patchResult = await transaction.prepareAndApplyPatch(patch);
       await transaction.recordConfig(configFile, nextCommit);
-      result = await describePreparedUpdate(update, metadata, patchResult, gitRunner);
+      result = await describePreparedUpdate(
+        update,
+        metadata,
+        patchResult,
+        patch.patchPaths,
+        gitRunner,
+        onProgress,
+      );
       onProgress?.(
         result.hadConflicts
           ? "Patchworks prepared the update with conflicts that require review."

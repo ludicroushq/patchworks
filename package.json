@@ -13,7 +13,7 @@
     "clean": "bun run --filter patchworks --filter @patchworks/docs clean && rm -rf node_modules packages/*/node_modules docs/node_modules coverage",
     "dev": "bun run --parallel --filter patchworks --filter @patchworks/docs dev",
     "dev:docs": "bun run --filter @patchworks/docs dev",
-    "lint": "oxlint --disable-nested-config . && bun run lint:workflows",
+    "lint": "oxlint --disable-nested-config --format default . && bun run lint:workflows",
     "lint:fix": "oxlint --disable-nested-config . --fix",
     "lint:workflows": "jactionlint --profile correctness --no-online --shellcheck shellcheck action.yml .github/actions/*/action.y*ml .github/workflows/*.y*ml",
     "preview:publish": "pkg-pr-new publish --comment=update --packageManager=bun './packages/patchworks'",
@@ -35,7 +35,7 @@
     "@changesets/cli": "2.31.1",
     "@types/bun": "1.4.4",
     "@types/node": "24.13.3",
-    "@vitest/coverage-v8": "4.1.10",
+    "@vitest/coverage-v8": "4.1.12",
     "knip": "6.40.0",
     "oxfmt": "0.76.0",
     "oxlint": "1.75.0",
@@ -44,11 +44,11 @@
     "publint": "0.3.21",
     "tsdown": "0.21.10",
     "typescript": "6.0.3",
-    "vitest": "4.1.10"
+    "vitest": "4.1.12"
   },
   "overrides": {
-    "postcss": "8.5.21",
-    "sharp": "0.35.3"
+    "postcss": "8.5.23",
+    "sharp": "0.35.5"
   },
   "engines": {
     "bun": ">=1.4.4",

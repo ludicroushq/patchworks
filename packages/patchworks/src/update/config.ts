@@ -145,14 +145,18 @@ export async function writePatchworksConfig(
   configPath: string,
   config: PatchworksConfig,
   mode: number,
-): Promise<void> {
-  await replacePatchworksConfig(configPath, `${JSON.stringify(config, null, 2)}\n`, mode);
+  expected?: Buffer,
+): Promise<Buffer> {
+  const contents = Buffer.from(`${JSON.stringify(config, null, 2)}\n`);
+  await replacePatchworksConfig(configPath, contents, mode, expected);
+  return contents;
 }
 
 export async function replacePatchworksConfig(
   configPath: string,
-  contents: string | Buffer,
+  contents: Buffer,
   mode: number,
+  expected?: Buffer,
 ): Promise<void> {
   const directory = path.dirname(configPath);
   const temporaryPath = path.join(directory, `.patchworks.json.tmp-${process.pid}-${randomUUID()}`);
@@ -170,6 +174,22 @@ export async function replacePatchworksConfig(
     const current = await lstat(configPath);
     if (current.isSymbolicLink() || !current.isFile()) {
       throw new Error("Refusing to replace an unsafe .patchworks.json path");
+    }
+    if (expected) {
+      const existing = await open(configPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        if (
+          (current.mode & 0o777) !== mode ||
+          current.size !== expected.length ||
+          !(await existing.readFile()).equals(expected)
+        ) {
+          throw new Error(
+            ".patchworks.json changed during the update. Preserving the newer version.",
+          );
+        }
+      } finally {
+        await existing.close();
+      }
     }
     await rename(temporaryPath, configPath);
   } catch (error) {

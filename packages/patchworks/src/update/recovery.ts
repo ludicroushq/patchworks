@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, open, readFile, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  copyFile,
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  rm,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -7,62 +18,112 @@ import { isErrnoException, pathState } from "../core/filesystem.js";
 import type { GitRunner } from "../core/git.js";
 import { replacePatchworksConfig, writePatchworksConfig } from "./config.js";
 import type { PatchworksConfigFile } from "./config.js";
-import { applyPatch, assertSafeAncestors, preparePatchPaths, resolveSafePath } from "./patch.js";
+import { createPatchRecovery } from "./ownership.js";
+import {
+  applyPatch,
+  assertSafeAncestors,
+  preparePatchPaths,
+  resolveSafePath,
+  trackedPatchPaths,
+} from "./patch.js";
 import type { PatchApplicationResult, PatchRecovery, PreparedPatchPath } from "./patch.js";
 import type { UpdatePatch } from "./plan.js";
 
 const LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 
+function lockBusy(lockPath: string, cause?: unknown): Error {
+  return new Error(
+    `Another Patchworks update appears to be running (${lockPath}). If it is not, remove this lock file and retry.`,
+    { cause },
+  );
+}
+
+async function reclaimStaleLock(lockPath: string): Promise<void> {
+  // Register first so two stale readers cannot both pass the check. Each
+  // removes only its own directory. Ignore abandoned claims after 24 hours.
+  const prefix = path.basename(lockPath) + ".recover-";
+  const directory = path.dirname(lockPath);
+  const claim = await mkdtemp(path.join(directory, prefix));
+  try {
+    for (const name of await readdir(directory)) {
+      if (!name.startsWith(prefix) || name === path.basename(claim)) continue;
+      const other = await pathState(path.join(directory, name));
+      if (other && Date.now() - Number(other.mtimeMs) <= LOCK_MAX_AGE_MS) {
+        throw new Error(`Another Patchworks update is recovering the lock (${name}). Retry later.`);
+      }
+    }
+    // A contender may have finished recovery since the initial stat.
+    const current = await pathState(lockPath);
+    if (!current) return;
+    if (!current.isFile() || Date.now() - Number(current.mtimeMs) <= LOCK_MAX_AGE_MS) {
+      throw lockBusy(lockPath);
+    }
+    await unlink(lockPath);
+  } finally {
+    await rmdir(claim);
+  }
+}
+
+async function openRunLock(lockPath: string) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await open(lockPath, "wx", 0o600);
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "EEXIST") throw error;
+      if (attempt > 0) throw lockBusy(lockPath, error);
+      const current = await pathState(lockPath);
+      if (!current) continue;
+      if (!current.isFile() || Date.now() - Number(current.mtimeMs) <= LOCK_MAX_AGE_MS) {
+        throw lockBusy(lockPath, error);
+      }
+      await reclaimStaleLock(lockPath);
+    }
+  }
+}
+
 async function acquireRunLock(
   workspace: string,
   gitRunner: GitRunner,
 ): Promise<() => Promise<void>> {
-  const gitPath = await gitRunner(["rev-parse", "--git-path", "patchworks.lock"]);
-  const value = gitPath.stdout.trim();
+  const gitPath = await gitRunner(["rev-parse", "--git-path", "patchworks.lock"], {
+    output: "paths",
+  });
+  const value = gitPath.stdout.replace(/\n$/, "");
   const lockPath = path.isAbsolute(value) ? value : path.resolve(workspace, value);
   const token = `${process.pid}:${randomUUID()}`;
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const handle = await open(lockPath, "wx", 0o600);
-      await handle.writeFile(
-        `${JSON.stringify({ token, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
-      );
-      await handle.close();
-
-      return async () => {
-        try {
-          const contents = await readFile(lockPath, "utf8");
-          const parsed: unknown = JSON.parse(contents);
-          if (parsed === null) {
-            throw new Error(`Expected a JSON object in the update lock at ${lockPath}, found null`);
-          }
-          if (typeof parsed === "object" && "token" in parsed && parsed.token === token) {
-            await unlink(lockPath);
-          }
-        } catch (error) {
-          if (!isErrnoException(error) || error.code !== "ENOENT") {
-            throw error;
-          }
-        }
-      };
-    } catch (error) {
-      if (!isErrnoException(error) || error.code !== "EEXIST") {
-        throw error;
-      }
-
-      const lockStat = await stat(lockPath);
-      if (Date.now() - lockStat.mtimeMs <= LOCK_MAX_AGE_MS || attempt > 0) {
-        throw new Error(
-          `Another Patchworks update appears to be running (${lockPath}). If it is not, remove this lock file and retry.`,
-          { cause: error },
-        );
-      }
-      await unlink(lockPath);
-    }
+  const handle = await openRunLock(lockPath);
+  try {
+    await handle.writeFile(
+      `${JSON.stringify({ token, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
+    );
+  } catch (error) {
+    // A partial write has no usable token. Check the open file's identity
+    // before removing it so a replacement lock survives.
+    const file = await handle.stat();
+    const current = await pathState(lockPath);
+    if (current?.dev === file.dev && current.ino === file.ino) await unlink(lockPath);
+    throw error;
+  } finally {
+    await handle.close();
   }
 
-  throw new Error("Unable to acquire the Patchworks update lock");
+  return async () => {
+    try {
+      const contents = await readFile(lockPath, "utf8");
+      const parsed: unknown = JSON.parse(contents);
+      if (parsed === null) {
+        throw new Error(`Expected a JSON object in the update lock at ${lockPath}, found null`);
+      }
+      if (typeof parsed === "object" && "token" in parsed && parsed.token === token) {
+        await unlink(lockPath);
+      }
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  };
 }
 
 export async function beginUpdateTransaction(workspace: string, gitRunner: GitRunner) {
@@ -70,8 +131,9 @@ export async function beginUpdateTransaction(workspace: string, gitRunner: GitRu
   const temporaryRefs: string[] = [];
   let temporaryDirectory: string | undefined;
   let preparedPaths: PreparedPatchPath[] = [];
-  const patchRecovery: PatchRecovery = { artifactFiles: [], artifactDirectories: [] };
-  let configToRestore: PatchworksConfigFile | undefined;
+  let patchRecovery: PatchRecovery | undefined;
+  const missingDirectories = new Set<string>();
+  let configToRestore: { original: PatchworksConfigFile; written: Buffer } | undefined;
   const failures: string[] = [];
 
   async function release(): Promise<string[]> {
@@ -96,42 +158,49 @@ export async function beginUpdateTransaction(workspace: string, gitRunner: GitRu
     },
     async prepareAndApplyPatch(patch: UpdatePatch): Promise<PatchApplicationResult> {
       const { diff, gitlinkPaths, nextCommit, patchPaths } = patch;
+      await trackedPatchPaths(gitRunner, ".patchworks.json");
       if (diff.length === 0) {
         return { alreadyApplied: false, hadConflicts: false, rejectArtifacts: [] };
       }
 
       temporaryDirectory = await mkdtemp(path.join(tmpdir(), "patchworks-"));
       const patchFile = path.join(temporaryDirectory, `${nextCommit}.patch`);
-      await writeFile(patchFile, diff, { encoding: "utf8", flag: "wx" });
-      preparedPaths = await preparePatchPaths(
-        workspace,
-        patchPaths,
-        nextCommit,
-        gitRunner,
+      await writeFile(patchFile, diff, { flag: "wx" });
+      preparedPaths = await preparePatchPaths(workspace, patchPaths, nextCommit, gitRunner, {
         gitlinkPaths,
-      );
+        removedPaths: patch.removedPaths,
+        replacedGitlinks: patch.replacedGitlinks,
+        missingDirectories,
+      });
+      patchRecovery = createPatchRecovery(workspace, preparedPaths, gitRunner);
       return applyPatch(workspace, patchFile, nextCommit, preparedPaths, gitRunner, patchRecovery);
     },
     async recordConfig(configFile: PatchworksConfigFile, nextCommit: string): Promise<void> {
-      await writePatchworksConfig(
+      const written = await writePatchworksConfig(
         configFile.path,
         { ...configFile.config, commit: nextCommit },
         configFile.mode,
+        configFile.contents,
       );
-      configToRestore = configFile;
+      configToRestore = { original: configFile, written };
     },
     release,
     async rollback(error: unknown): Promise<never> {
       try {
         if (configToRestore) {
-          const { path: configPath, contents, mode } = configToRestore;
+          const {
+            original: { path: configPath, contents, mode },
+            written,
+          } = configToRestore;
           await attemptCleanup(failures, "Restore .patchworks.json", () =>
-            replacePatchworksConfig(configPath, contents, mode),
+            replacePatchworksConfig(configPath, contents, mode, written),
           );
         }
-        await attemptCleanup(failures, "Restore patch paths", () =>
-          rollbackPatch(workspace, preparedPaths, patchRecovery, gitRunner, failures),
-        );
+        await attemptCleanup(failures, "Restore patch paths", async () => {
+          if (!patchRecovery?.mode) return;
+          patchRecovery.artifactDirectories.push(...missingDirectories);
+          await rollbackPatch(workspace, preparedPaths, patchRecovery, gitRunner, failures);
+        });
       } finally {
         await release();
       }
@@ -191,21 +260,21 @@ async function rollbackPatch(
   gitRunner: GitRunner,
   failures: string[],
 ): Promise<void> {
-  if (!recovery.mode) {
-    return;
-  }
-
-  const addedPaths = [...recovery.artifactFiles];
+  const { preserved, changedIndex, indexOnly } = await recovery.ownership.inspect(failures);
+  // A later file edit is independent of the intent-to-add entry we created.
+  // Keep its bytes but remove our index entry unless the user staged it.
+  const addedPaths = recovery.artifactFiles.filter((file) => !changedIndex.has(file));
   // Remove added files first so restored descendants can reclaim their directories.
   for (const prepared of preparedPaths) {
-    if (prepared.wasTracked) continue;
+    if (prepared.wasTracked || changedIndex.has(prepared.path)) continue;
     const relativePath = prepared.path;
     addedPaths.push(relativePath);
+    if (preserved.has(relativePath)) continue;
     await attemptCleanup(failures, `Remove ${relativePath}`, () =>
       removeGeneratedPath(workspace, relativePath, prepared.isGitlink ? "either" : "file"),
     );
   }
-  if (addedPaths.length) {
+  if (addedPaths.length && recovery.mode !== "partial") {
     await attemptCleanup(failures, "Remove generated index entries", () =>
       gitRunner(["update-index", "--force-remove", "-z", "--stdin"], {
         input: `${addedPaths.join("\0")}\0`,
@@ -213,25 +282,50 @@ async function rollbackPatch(
     );
   }
 
+  // A worktree edit can arrive before ordinary files are unstaged. Removing
+  // our stage in that case must leave the editor's bytes untouched.
+  const stagesToRestore = preparedPaths
+    .filter((item) => item.wasTracked && indexOnly.has(item.path))
+    .map((item) => item.path);
+  for (let i = 0; i < stagesToRestore.length; i += 200) {
+    await attemptCleanup(failures, "Restore index without replacing later edits", () =>
+      gitRunner([
+        "--literal-pathspecs",
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--",
+        ...stagesToRestore.slice(i, i + 200),
+      ]),
+    );
+  }
+
   const trackedPaths: string[] = [];
   for (const prepared of preparedPaths) {
     const relativePath = prepared.path;
-    if (prepared.wasTracked) {
+    if (prepared.wasTracked && !preserved.has(relativePath)) {
       await attemptCleanup(failures, `Restore ${relativePath}`, async () => {
         const target = resolveSafePath(workspace, relativePath);
         await assertSafeAncestors(workspace, target);
         if (!prepared.isGitlink && (await pathState(target))?.isDirectory()) {
           throw new Error("a directory now occupies the patched path");
         }
-        trackedPaths.push(relativePath);
+        const original = recovery.filteredOriginals?.get(relativePath);
+        if (original) {
+          const state = await pathState(target);
+          if (state) await unlink(target);
+          await copyFile(original, target, constants.COPYFILE_EXCL);
+        } else {
+          trackedPaths.push(relativePath);
+        }
       });
     }
-    if (recovery.mode === "reject") {
-      const reject = `${relativePath}.rej`;
-      await attemptCleanup(failures, `Remove ${reject}`, () =>
-        removeGeneratedPath(workspace, reject),
-      );
-    }
+  }
+  for (const reject of recovery.pendingRejects) {
+    if (preserved.has(reject)) continue;
+    await attemptCleanup(failures, `Remove ${reject}`, () =>
+      removeGeneratedPath(workspace, reject),
+    );
   }
 
   for (let index = 0; index < trackedPaths.length; index += 200) {
@@ -240,7 +334,7 @@ async function rollbackPatch(
         "--literal-pathspecs",
         "restore",
         "--source=HEAD",
-        "--staged",
+        ...(recovery.mode === "partial" ? [] : ["--staged"]),
         "--worktree",
         "--no-recurse-submodules",
         "--",
@@ -249,6 +343,7 @@ async function rollbackPatch(
     );
   }
   for (const file of recovery.artifactFiles) {
+    if (preserved.has(file)) continue;
     await attemptCleanup(failures, `Remove ${file}`, () => removeGeneratedPath(workspace, file));
   }
   const directories = [...recovery.artifactDirectories].sort(
