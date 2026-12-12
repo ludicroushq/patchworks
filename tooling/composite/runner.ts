@@ -227,7 +227,8 @@ export async function runComposite(
       if (step.uses.startsWith("actions/setup-node@")) {
         const { code, stdout } = await run(["node", "--version"], workspace, env);
         assert.equal(code, 0, "Failed to resolve the fixture's Node.js version");
-        assert.equal(stdout.trim().split(".")[0], `v${inputs["node-version"]}`);
+        // The Action pin is checked against mise. Allow newer local patches of that major.
+        assert.equal(stdout.trim().split(".")[0], `v${inputs["node-version"]?.split(".")[0]}`);
       } else if (step.uses.startsWith("actions/checkout@")) {
         assert.equal(inputs["fetch-depth"], "0", "Checkout fixture clones full history");
         assert.equal(

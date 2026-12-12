@@ -3,6 +3,7 @@ import { appendFileSync, lstatSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 
 const WORKFLOW_PREFIX = ".github/workflows/";
 const NPM_REGISTRY = "https://registry.npmjs.org/";
@@ -193,8 +194,8 @@ function parseGitStatus(output) {
   return [...new Set(files)].sort();
 }
 
-/** @param {string} body @param {string[]} rejectFiles */
-function replaceRejectSection(body, rejectFiles, hadConflicts = false) {
+/** @param {string} body @param {string[]} rejectFiles @param {boolean} hadConflicts @param {string} guidance */
+function replaceRejectSection(body, rejectFiles, hadConflicts, guidance) {
   const noRejects = hadConflicts
     ? "- Conflicts reported; no reject artifact paths were available."
     : "- None";
@@ -202,7 +203,7 @@ function replaceRejectSection(body, rejectFiles, hadConflicts = false) {
     rejectFiles.length === 0
       ? noRejects
       : rejectFiles.map((file) => `- \`${displayPath(file)}\``).join("\n");
-  const section = `## Rejects\n\n${rejects}`;
+  const section = [`## Rejects\n\n${rejects}`, guidance].filter(Boolean).join("\n\n");
   const existing = /(^|\n)## Rejects\s*\n[\s\S]*?(?=\n## |$)/;
 
   if (existing.test(body)) {
@@ -226,20 +227,58 @@ async function requestJson(url, token, fetchImpl, post) {
     redirect: "error",
     signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
-  const body = await response.text();
-
   if (!response.ok) {
+    const body = await response.text().catch(() => "");
     const error = new Error(
       `GitHub API request failed (${response.status}): ${cleanApiErrorBody(body)}`,
     );
-    throw Object.assign(error, { status: response.status });
+    const retryable =
+      [408, 500, 502, 503, 504].includes(response.status) &&
+      !response.headers.has("retry-after") &&
+      response.headers.get("x-ratelimit-remaining") !== "0";
+    throw Object.assign(error, { status: response.status, retryable });
   }
 
+  const body = await response.text();
   return {
     data: /** @type {unknown} */ (body ? JSON.parse(body) : null),
     hasNextPage: /;\s*rel="next"/.test(response.headers.get("link") ?? ""),
   };
 }
+
+/** @param {unknown} error */
+function transientReadError(error) {
+  if (!isObject(error)) return false;
+  if (error["retryable"] === true || error["name"] === "TimeoutError") return true;
+  const { cause } = error;
+  const code = isObject(cause) ? cause["code"] : undefined;
+  return (
+    code === "ECONNRESET" ||
+    code === "ETIMEDOUT" ||
+    code === "EAI_AGAIN" ||
+    code === "UND_ERR_SOCKET"
+  );
+}
+
+/** @param {string} token @param {typeof fetch} fetchImpl */
+function createReader(token, fetchImpl) {
+  // One extra GET per check, shared across endpoints and all history pages.
+  // PR creation and its single reconciliation lookup deliberately bypass this reader.
+  let canRetry = true;
+  /** @param {URL} url */
+  return async function read(url) {
+    try {
+      return await requestJson(url, token, fetchImpl);
+    } catch (error) {
+      if (!canRetry || !transientReadError(error)) throw error;
+      canRetry = false;
+      await delay(250);
+      return requestJson(url, token, fetchImpl);
+    }
+  };
+}
+
+/** @typedef {ReturnType<typeof createReader>} ApiReader */
 
 /** @param {string} apiUrl @param {string} repository @param {string} branch */
 function updateEndpoints(apiUrl, repository, branch) {
@@ -260,10 +299,10 @@ function updateEndpoints(apiUrl, repository, branch) {
   };
 }
 
-/** @param {URL} url @param {string} token @param {typeof fetch} fetchImpl */
-async function readBranchSnapshot(url, token, fetchImpl) {
+/** @param {URL} url @param {ApiReader} read */
+async function readBranchSnapshot(url, read) {
   try {
-    const { data } = await requestJson(url, token, fetchImpl);
+    const { data } = await read(url);
     const object = isObject(data) ? data["object"] : undefined;
     const sha = isObject(object) ? object["sha"] : null;
     if (!isCommitSha(sha)) throw new Error("GitHub returned invalid metadata for the branch");
@@ -274,8 +313,8 @@ async function readBranchSnapshot(url, token, fetchImpl) {
   }
 }
 
-/** @param {URL} url @param {string} token @param {typeof fetch} fetchImpl */
-async function latestMergedHead(url, token, fetchImpl) {
+/** @param {URL} url @param {ApiReader} read */
+async function latestMergedHead(url, read) {
   url.searchParams.set("state", "closed");
   url.searchParams.set("sort", "created");
   url.searchParams.set("direction", "asc");
@@ -287,7 +326,7 @@ async function latestMergedHead(url, token, fetchImpl) {
     // Ordering by creation time keeps edits to closed PRs from moving them between pages.
     const pageUrl = new URL(url);
     pageUrl.searchParams.set("page", String(page));
-    const { data, hasNextPage } = await requestJson(pageUrl, token, fetchImpl);
+    const { data, hasNextPage } = await read(pageUrl);
     if (!isArray(data)) throw new Error("GitHub returned invalid pull-request history");
     pulls.push(...data);
     // Probe beyond a full page even if an intermediary stripped the Link header.
@@ -365,9 +404,10 @@ export async function preflight({
   }
 
   const { pullsUrl, openPullsUrl, branchUrl } = updateEndpoints(apiUrl, repository, branch);
+  const read = createReader(token, fetchImpl);
   let pulls;
   try {
-    ({ data: pulls } = await requestJson(openPullsUrl, token, fetchImpl));
+    ({ data: pulls } = await read(openPullsUrl));
   } catch (error) {
     return {
       blocked: true,
@@ -407,7 +447,7 @@ export async function preflight({
 
   let branchSnapshot;
   try {
-    branchSnapshot = await readBranchSnapshot(branchUrl, token, fetchImpl);
+    branchSnapshot = await readBranchSnapshot(branchUrl, read);
   } catch (error) {
     return blockedPreflight(
       `Patchworks could not determine whether update branch ${JSON.stringify(branch)} already exists. It stopped before checkout to preserve any orphaned or human commits. ${error instanceof Error ? error.message : String(error)}`,
@@ -418,7 +458,7 @@ export async function preflight({
   if (branchSnapshot !== "absent") {
     let mergedHead;
     try {
-      mergedHead = await latestMergedHead(pullsUrl, token, fetchImpl);
+      mergedHead = await latestMergedHead(pullsUrl, read);
     } catch (error) {
       return blockedPreflight(
         `Patchworks found update branch ${JSON.stringify(branch)} without an open pull request, but could not verify its merged pull-request history. It stopped before checkout to preserve the branch. ${error instanceof Error ? error.message : String(error)}`,
@@ -460,9 +500,10 @@ export async function guardPublish({
   token,
 }) {
   verifyPublishSnapshot(token, expectedBranch);
-  await ensureNoOpenPull({ apiUrl, branch, fetchImpl, repository, token });
-  const { branchUrl } = updateEndpoints(apiUrl, repository, branch);
-  const branchSnapshot = await readBranchSnapshot(branchUrl, token, fetchImpl);
+  const read = createReader(token, fetchImpl);
+  const { branchUrl, openPullsUrl } = updateEndpoints(apiUrl, repository, branch);
+  await checkOpenPulls(openPullsUrl, read);
+  const branchSnapshot = await readBranchSnapshot(branchUrl, read);
   if (branchSnapshot !== expectedBranch) {
     throw new Error(
       `Update branch ${JSON.stringify(branch)} changed after preflight (expected ${expectedBranch}, found ${branchSnapshot}). Rerun the update to recheck branch safety.`,
@@ -480,7 +521,7 @@ export function verifyPublishSnapshot(token, expectedBranch) {
 }
 
 /** @param {PublishContext} options */
-export async function ensureNoOpenPull({
+export function ensureNoOpenPull({
   apiUrl,
   branch,
   fetchImpl = globalThis.fetch,
@@ -488,7 +529,12 @@ export async function ensureNoOpenPull({
   token,
 }) {
   const { openPullsUrl } = updateEndpoints(apiUrl, repository, branch);
-  const { data: pulls } = await requestJson(openPullsUrl, token, fetchImpl);
+  return checkOpenPulls(openPullsUrl, createReader(token, fetchImpl));
+}
+
+/** @param {URL} openPullsUrl @param {ApiReader} read */
+async function checkOpenPulls(openPullsUrl, read) {
+  const { data: pulls } = await read(openPullsUrl);
   if (!isArray(pulls)) {
     throw new Error("GitHub returned an invalid pull request response");
   }
@@ -905,10 +951,15 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   const status = hadConflicts ? "conflicts" : cleanStatus;
 
   const rawBody = reportValue(report, "prBody", "pr_body");
+  // Older CLIs classify all .rej paths as conflicts, including template files.
+  const guidance = rejectFiles.some((file) => !file.startsWith(".patchworks-rejects/"))
+    ? "Review each `.rej` file. Keep files that belong to the template and remove only generated rejects after resolving them."
+    : "";
   const prBody = replaceRejectSection(
     typeof rawBody === "string" ? rawBody : "",
     rejectFiles,
     hadConflicts,
+    guidance,
   );
 
   const commitMessage = reportValue(report, "commitMessage", "commit_message");
@@ -934,8 +985,9 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
         ? [
             "",
             rejectFiles.length > 0
-              ? "Resolve and remove every legacy `.rej` file and the current `.patchworks-rejects/<commit>/` artifact tree before merging."
+              ? "Resolve the conflicts and remove generated artifacts under `.patchworks-rejects/<commit>/` before merging."
               : "Patchworks reported conflicts, but no reject artifact paths were available. Inspect the update before merging.",
+            ...(guidance ? [guidance] : []),
           ]
         : []),
     ].join("\n"),

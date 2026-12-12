@@ -527,16 +527,58 @@ describe("preflight", () => {
     expect(result.message).toContain("invalid pull-request history");
   });
 
-  it("fails closed when it cannot determine whether an update PR exists", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () => response(403, { message: "Forbidden" }));
-    const result = await preflight({
-      ...base,
-      customToken: false,
-      fetchImpl,
-    });
+  it.each([
+    [401, {}],
+    [403, {}],
+    [404, {}],
+    [429, {}],
+    [503, { "retry-after": "30" }],
+    [502, { "x-ratelimit-remaining": "0" }],
+  ] as const)(
+    "does not retry a restricted or permanent lookup failure (%i, %j)",
+    async (status, headers) => {
+      const fetchImpl = vi.fn<typeof fetch>(async () =>
+        response(status, { message: "Unavailable" }, headers),
+      );
+      const result = await preflight({
+        ...base,
+        customToken: false,
+        fetchImpl,
+      });
 
+      expect(result.blocked).toBe(true);
+      expect(result.message).toContain("would not overwrite human conflict resolutions");
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("still skips checkout if a transient lookup failure hid an open PR", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }))
+      .mockResolvedValueOnce(response(200, [{ html_url: "https://github.test/pull/1" }]));
+    const result = await preflight({ ...base, customToken: true, fetchImpl });
+    expect(result.outputs.status).toBe("pull-request-open");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchCall(fetchImpl, 1).url.href).toBe(fetchCall(fetchImpl, 0).url.href);
+  });
+
+  it("spends at most one extra request across the entire preflight, including history pages", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(200, { object: { sha: "b".repeat(40) } }))
+      .mockResolvedValueOnce(response(502, {}))
+      .mockResolvedValueOnce(
+        response(200, [], { Link: '<https://api.github.test/pulls?page=2>; rel="next"' }),
+      )
+      .mockResolvedValueOnce(response(504, {}));
+    const result = await preflight({ ...base, customToken: true, fetchImpl });
     expect(result.blocked).toBe(true);
-    expect(result.message).toContain("would not overwrite human conflict resolutions");
+    expect(result.message).toContain("504");
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+    expect(fetchCall(fetchImpl, 2).url.href).toBe(fetchCall(fetchImpl, 3).url.href);
+    expect(fetchCall(fetchImpl, 4).url.searchParams.get("page")).toBe("2");
   });
 
   it("includes non-Error lookup failures without exposing a stack", async () => {
@@ -555,6 +597,7 @@ describe("preflight", () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(500, { message: "Unavailable" }))
       .mockResolvedValueOnce(response(500, { message: "Unavailable" }));
     const result = await preflight({
       ...base,
@@ -564,6 +607,7 @@ describe("preflight", () => {
 
     expect(result.blocked).toBe(true);
     expect(result.message).toContain("could not determine whether update branch");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(result.message).toContain("orphaned or human commits");
   });
 
@@ -760,10 +804,12 @@ describe("publish guard", () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(response(200, []))
+      .mockResolvedValueOnce(response(503, { message: "Unavailable" }))
       .mockResolvedValueOnce(response(503, { message: "Unavailable" }));
     await expect(guardPublish({ ...options, fetchImpl })).rejects.toThrow(
       "GitHub API request failed (503)",
     );
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -1210,6 +1256,33 @@ describe("report collection", () => {
     expect(result.outputs.pr_body).toContain("## Metadata");
     expect(result.summary).toContain("Reject artifacts: 2");
     expect(result.summary).toContain(".patchworks-rejects/<commit>/");
+  });
+
+  it("keeps an older CLI's conflict signal without telling people to delete template data", () => {
+    const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
+    const reportPath = join(directory, "report.json");
+    writeFileSync(
+      reportPath,
+      JSON.stringify({
+        changedFiles: ["fixture.rej"],
+        commitMessage: "Patchworks update",
+        hadConflicts: true,
+        prBody:
+          "## Rejects\n\n- `fixture.rej`\n\nResolve every reject artifact and remove it before merging.",
+        prTitle: "Update template",
+        rejectFiles: ["fixture.rej"],
+        status: "conflicts",
+      }),
+    );
+    const result = collectReport({
+      reportPath,
+      spawn: mockSpawn({ stdout: " A fixture.rej\0" }).spawn,
+      workspace: directory,
+    });
+    expect(result.outputs.status).toBe("conflicts");
+    expect(result.outputs.pr_body).toContain("- `fixture.rej`");
+    expect(result.outputs.pr_body).toContain("Keep files that belong to the template");
+    expect(result.summary).toContain("Keep files that belong to the template");
   });
 
   it("honors engine conflict state when an artifact is absent from git status", () => {

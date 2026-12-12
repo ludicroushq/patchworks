@@ -90,6 +90,16 @@ export async function verifyComposite(
   fixtureRoot: string,
 ): Promise<void> {
   const action = parseAction(await readFile(join(repositoryRoot, "action.yml"), "utf8"));
+  const mise = Bun.TOML.parse(await readFile(join(repositoryRoot, "mise.toml"), "utf8"));
+  assert.ok(isRecord(mise), "Expected a mise configuration");
+  const tools = mise["tools"];
+  assert.ok(isRecord(tools) && typeof tools["node"] === "string");
+  const setupNode = action.runs.steps.find((step) => step.uses?.startsWith("actions/setup-node@"));
+  assert.equal(
+    setupNode?.with?.["node-version"],
+    tools["node"],
+    "Action and mise Node pins differ",
+  );
   await mkdir(fixtureRoot, { recursive: true });
   const root = await realpath(fixtureRoot);
   const environment = await createEnvironment(root);
@@ -168,6 +178,23 @@ export async function verifyComposite(
     assert.equal(fixture.pulls.length, 1);
     assert.equal(await fixture.readRef(), head);
   });
+
+  await scenario(
+    "transient-open-pull-read",
+    { change: "clean", token: defaultToken, failFirstOpenPullRead: true },
+    async (fixture, execute) => {
+      await checkPublication(fixture, await execute());
+      assert.deepEqual(fixture.requests, [
+        "pulls:open",
+        "pulls:open",
+        "branch",
+        "pulls:open",
+        "branch",
+        "pulls:open",
+        "create pull",
+      ]);
+    },
+  );
 
   await scenario(
     "late-edit",

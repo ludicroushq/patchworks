@@ -28,6 +28,7 @@ type FixtureOptions = {
     | "gitlink-replace";
   token: string;
   race?: "absent" | "existing";
+  failFirstOpenPullRead?: boolean;
   pullCreationFailure?: "before-create" | "after-create";
 };
 
@@ -212,6 +213,7 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
   const pulls: PullRequest[] = [];
   const apiErrors: unknown[] = [];
   const requests: string[] = [];
+  let failOpenPullRead = options.failFirstOpenPullRead;
   let openPull: object | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -239,7 +241,13 @@ export async function createFixture(root: string, env: NodeJS.ProcessEnv, option
           } else {
             requests.push(`pulls:${state}`);
           }
-          if (state === "open") return Response.json(openPull ? [openPull] : []);
+          if (state === "open") {
+            if (failOpenPullRead) {
+              failOpenPullRead = false;
+              return Response.json({ message: "Service Unavailable" }, { status: 503 });
+            }
+            return Response.json(openPull ? [openPull] : []);
+          }
           assert.equal(state, "closed");
           return Response.json(
             mergedHead ? [{ merged_at: "2026-01-01T00:00:00Z", head: { sha: mergedHead } }] : [],
