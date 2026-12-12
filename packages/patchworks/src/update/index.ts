@@ -88,6 +88,7 @@ export async function runPatchworksUpdate(
         patchResult,
         patch.patchPaths,
         gitRunner,
+        onProgress,
       );
       onProgress?.(
         result.hadConflicts

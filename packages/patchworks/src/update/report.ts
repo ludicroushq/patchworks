@@ -65,6 +65,7 @@ export async function describePreparedUpdate(
   patchResult: PatchApplicationResult,
   patchPaths: readonly string[],
   gitRunner: GitRunner,
+  onProgress?: (message: string) => void,
 ): Promise<PatchworksResult> {
   const { templateRepo, templateBranch, currentCommit, nextCommit, rebased } = update;
   // A changed .gitignore can expose unrelated local files. Report only paths
@@ -97,6 +98,13 @@ export async function describePreparedUpdate(
       ? `Git reported rejected hunks. Review ${patchResult.conflictArtifact ?? "the reject artifacts"}.`
       : undefined,
   ].filter((warning): warning is string => Boolean(warning));
+  // A retained submodule checkout can appear as "path/" after deleting its gitlink.
+  if (changed.some((file) => !owned.has(file.replace(/\/$/, "")))) {
+    const warning =
+      "Patchworks excluded other local changes from this update. Review them separately with git status before staging files.";
+    warnings.push(warning);
+    onProgress?.(warning);
+  }
   const prBody = buildPullRequestBody({
     templateRepo,
     templateBranch,

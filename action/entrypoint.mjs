@@ -75,11 +75,7 @@ async function main() {
       });
       writeCommandFile(GITHUB_OUTPUT, result.outputs);
       appendSummary(GITHUB_STEP_SUMMARY, result.summary);
-      if (result.outputs.had_conflicts === "true") {
-        writeWarning(
-          "Patchworks produced reject artifacts. Resolve and remove every legacy .rej file and the current .patchworks-rejects/<commit>/ artifact tree before merging the pull request.",
-        );
-      }
+      if (result.warning) writeWarning(result.warning);
       return;
     }
 

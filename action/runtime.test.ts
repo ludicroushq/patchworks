@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import type {
   SpawnSyncOptions,
   SpawnSyncOptionsWithBufferEncoding,
   SpawnSyncOptionsWithStringEncoding,
   SpawnSyncReturns,
 } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { Mock } from "vitest";
 import { describe, expect, it, vi } from "vitest";
@@ -1258,9 +1260,20 @@ describe("report collection", () => {
     expect(result.summary).toContain(".patchworks-rejects/<commit>/");
   });
 
-  it("keeps an older CLI's conflict signal without telling people to delete template data", () => {
+  it("keeps an older CLI's conflict signal without telling people to delete template data", ({
+    onTestFinished,
+  }) => {
     const directory = mkdtempSync(join(tmpdir(), "patchworks-action-test-"));
+    onTestFinished(() => {
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const workspace = join(directory, "checkout");
+    const output = join(directory, "output");
+    const summary = join(directory, "summary");
     const reportPath = join(directory, "report.json");
+    execFileSync("git", ["init", "-q", workspace]);
+    writeFileSync(join(workspace, "fixture.rej"), "template data\n");
+    execFileSync("git", ["add", "--force", "--intent-to-add", "fixture.rej"], { cwd: workspace });
     writeFileSync(
       reportPath,
       JSON.stringify({
@@ -1274,15 +1287,27 @@ describe("report collection", () => {
         status: "conflicts",
       }),
     );
-    const result = collectReport({
-      reportPath,
-      spawn: mockSpawn({ stdout: " A fixture.rej\0" }).spawn,
-      workspace: directory,
+    const entrypoint = fileURLToPath(new URL("./entrypoint.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [entrypoint, "collect"], {
+      cwd: workspace,
+      encoding: "utf8",
+      env: {
+        PATH: process.env["PATH"],
+        GITHUB_OUTPUT: output,
+        GITHUB_STEP_SUMMARY: summary,
+        PATCHWORKS_REPORT: reportPath,
+        PATCHWORKS_WORKSPACE: workspace,
+      },
     });
-    expect(result.outputs.status).toBe("conflicts");
-    expect(result.outputs.pr_body).toContain("- `fixture.rej`");
-    expect(result.outputs.pr_body).toContain("Keep files that belong to the template");
-    expect(result.summary).toContain("Keep files that belong to the template");
+    expect(result.status).toBe(0);
+    const outputs = readFileSync(output, "utf8");
+    expect(outputs).toMatch(/\nstatus<<[^\n]+\nconflicts\n/);
+    expect(outputs).toContain("- `fixture.rej`");
+    expect(result.stderr).toContain("::warning title=Patchworks::");
+    for (const text of [outputs, readFileSync(summary, "utf8"), result.stderr]) {
+      expect(text).toContain("Keep files that belong to the template");
+      expect(text).not.toContain("remove every legacy");
+    }
   });
 
   it("honors engine conflict state when an artifact is absent from git status", () => {

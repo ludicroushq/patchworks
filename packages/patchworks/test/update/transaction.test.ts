@@ -128,13 +128,27 @@ describe("update transaction ownership", () => {
     await writePatchworksConfig(project, template, start);
     await commitAll(project, "ignore cache");
     await writeFile(join(project, "cache.rej"), "local\n");
+    await writeFile(join(project, "cache.dat"), "private\n");
+    await writeFile(join(project, "cache.\n::warning::text"), "unusual\n");
     await writeFile(join(template, ".gitignore"), "other\n");
     await commitAll(template, "stop ignoring");
-    const result = await runPatchworksUpdate({ workspace: project });
+    const progress: string[] = [];
+    const result = await runPatchworksUpdate({
+      workspace: project,
+      onProgress: (message) => {
+        progress.push(message);
+      },
+    });
+    expect(result.warnings).toEqual([
+      "Patchworks excluded other local changes from this update. Review them separately with git status before staging files.",
+    ]);
+    expect(progress).toContain(result.warnings[0]);
+    expect(progress.join("\n")).not.toContain("::warning::");
     expect(result.changedFiles).toEqual([".gitignore", ".patchworks.json"]);
     expect(result.status).toBe("updated");
     expect(result.rejectFiles).toEqual([]);
     expect(await readFile(join(project, "cache.rej"), "utf8")).toBe("local\n");
+    expect(await readFile(join(project, "cache.dat"), "utf8")).toBe("private\n");
   });
 
   it("refuses a plain file replaced with a directory before changing the index", async () => {

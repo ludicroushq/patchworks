@@ -955,6 +955,11 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   const guidance = rejectFiles.some((file) => !file.startsWith(".patchworks-rejects/"))
     ? "Review each `.rej` file. Keep files that belong to the template and remove only generated rejects after resolving them."
     : "";
+  const conflictMessage =
+    rejectFiles.length > 0
+      ? "Resolve the conflicts and remove generated artifacts under `.patchworks-rejects/<commit>/` before merging."
+      : "Patchworks reported conflicts, but no reject artifact paths were available. Inspect the update before merging.";
+  const warning = hadConflicts ? [conflictMessage, guidance].filter(Boolean).join(" ") : "";
   const prBody = replaceRejectSection(
     typeof rawBody === "string" ? rawBody : "",
     rejectFiles,
@@ -974,6 +979,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
   return {
     changedFiles,
     report,
+    warning,
     summary: [
       "### Patchworks update",
       "",
@@ -981,15 +987,7 @@ export function collectReport({ reportPath, workspace, spawn = spawnSync }) {
       `- Changed files: ${changedFiles.length}`,
       `- Reject artifacts: ${rejectFiles.length}`,
       `- Workflow files: ${workflowFiles.length}`,
-      ...(hadConflicts
-        ? [
-            "",
-            rejectFiles.length > 0
-              ? "Resolve the conflicts and remove generated artifacts under `.patchworks-rejects/<commit>/` before merging."
-              : "Patchworks reported conflicts, but no reject artifact paths were available. Inspect the update before merging.",
-            ...(guidance ? [guidance] : []),
-          ]
-        : []),
+      ...(warning ? ["", warning] : []),
     ].join("\n"),
     outputs: {
       changed_paths_digest: digest,
