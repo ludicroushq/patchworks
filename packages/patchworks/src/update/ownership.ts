@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { copyFile, lstat, readlink } from "node:fs/promises";
+import { copyFile, lstat, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { isErrnoException, pathState } from "../core/filesystem.js";
 import { DIFF_ARGS } from "../core/git.js";
@@ -165,22 +165,31 @@ function createPatchOwnership(
     const expected = await indexEntries(gitRunner, indexFile);
     for (const file of unexpected) {
       const entry = expected.get(file)?.split(" ");
-      if (!entry) continue;
+      if (!entry?.[3]) continue;
       const target = resolveSafePath(workspace, file);
       await assertSafeAncestors(workspace, target);
       const state = await pathState(target);
-      let hash;
       if (state?.isFile() && (entry[1] === "100644" || entry[1] === "100755")) {
-        hash = await gitRunner(["hash-object", "--no-filters", "--", file]);
+        if (Boolean(Number(state.mode) & 0o100) !== (entry[1] === "100755")) continue;
+        // Compare the bytes Git would check out. Cleaning the actual file could
+        // hide an editor's line-ending change, and the blob may itself be LF.
+        const checkout = await gitRunner(["cat-file", "--filters", `--path=${file}`, entry[3]], {
+          indexFile,
+          output: "buffer",
+          allowFailure: true,
+        });
+        if (checkout.code !== 0 || checkout.stdoutBytes?.length !== state.size) continue;
+        if (!checkout.stdoutBytes.equals(await readFile(target))) continue;
       } else if (state?.isSymbolicLink() && entry[1] === "120000") {
-        hash = await gitRunner(["hash-object", "--stdin"], {
+        const hash = await gitRunner(["hash-object", "--stdin"], {
           input: await readlink(target, { encoding: "buffer" }),
         });
+        if (hash.stdout.trim() !== entry[3]) continue;
+      } else {
+        continue;
       }
-      if (hash && hash.stdout.trim() === entry[3]) {
-        partialWrites.add(file);
-        unexpected.delete(file);
-      }
+      partialWrites.add(file);
+      unexpected.delete(file);
     }
   }
 

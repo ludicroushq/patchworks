@@ -1,4 +1,14 @@
-import { access, chmod, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createGitRunner } from "../../src/core/git.js";
@@ -392,6 +402,61 @@ describe("update transaction ownership", () => {
     expect(await readFile(join(project, "added.txt"), "utf8")).toBe("addition\n");
     expect(await git(project, "status", "--porcelain")).toBe("?? added.txt");
   });
+
+  async function preparePartialWrite(convert: boolean) {
+    const { project, template } = repos;
+    await failCheckoutFilter(project);
+    await git(project, "config", "core.autocrlf", String(convert));
+    await writeFile(join(template, "added.txt"), "added\n");
+    await writeFile(join(template, "hello.txt"), "updated\n");
+    return commitAll(template, "insert addition before filtered file");
+  }
+
+  it("rolls back a CRLF checkout after a partial write and permits a clean retry", async () => {
+    const { project } = repos;
+    const next = await preparePartialWrite(true);
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(/smudge filter/);
+    await expectUnchanged();
+    await git(project, "config", "filter.fixture.smudge", "cat");
+    await expect(runPatchworksUpdate({ workspace: project })).resolves.toMatchObject({
+      status: "updated",
+      nextCommit: next,
+    });
+    expect(await readFile(join(project, "added.txt"), "utf8")).toBe("added\r\n");
+  });
+
+  it.each(["line endings", "executable bit"])(
+    "preserves a later change to the %s of a partially written file",
+    async (edit) => {
+      const { project } = repos;
+      const added = join(project, "added.txt");
+      const convert = edit === "line endings";
+      await preparePartialWrite(convert);
+      const realGit = createGitRunner(project);
+      let written;
+      await expect(
+        runPatchworksUpdate({
+          workspace: project,
+          gitRunner: async (args, options) => {
+            const result = await realGit(args, options);
+            if (args[0] === "apply" && args[1] === "--index") {
+              written = await readFile(added, "utf8");
+              if (convert) await writeFile(added, "added\n");
+              else await chmod(added, 0o755);
+            }
+            return result;
+          },
+        }),
+      ).rejects.toThrow(
+        /smudge filter[\s\S]*Preserved an unexpected working tree change at added\.txt/,
+      );
+      expect(written).toBe(convert ? "added\r\n" : "added\n");
+      expect(await readFile(added, "utf8")).toBe("added\n");
+      expect(Boolean((await stat(added)).mode & 0o100)).toBe(edit === "executable bit");
+      expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("version one\n");
+      expect(await git(project, "status", "--porcelain")).toBe("?? added.txt");
+    },
+  );
 
   it("preserves edits made beside a failed filtered write", async () => {
     const { project, template } = repos;
