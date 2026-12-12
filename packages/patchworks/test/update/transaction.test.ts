@@ -235,6 +235,68 @@ describe("update transaction ownership", () => {
     });
   });
 
+  it("keeps the whole worktree and index when a required smudge filter fails, then retries", async () => {
+    const { project, template } = repos;
+    await Promise.all(
+      [project, template].map((directory) => writeFile(join(directory, "later.txt"), "old tail\n")),
+    );
+    await writeFile(join(project, ".gitattributes"), "hello.txt filter=fixture\n");
+    const current = await commitAll(template, "base with later file");
+    await writePatchworksConfig(project, template, current);
+    await commitAll(project, "prepare checkout filter");
+    await git(project, "config", "filter.fixture.clean", "cat");
+    await git(project, "config", "filter.fixture.smudge", "false");
+    await git(project, "config", "filter.fixture.required", "true");
+    await writeFile(join(template, "added.txt"), "added\n");
+    await writeFile(join(template, "hello.txt"), "new version\n");
+    await writeFile(join(template, "later.txt"), "new tail\n");
+    const next = await commitAll(template, "update filtered file between other changes");
+
+    await expect(runPatchworksUpdate({ workspace: project })).rejects.toThrow(/filter/);
+    await expect(access(join(project, "added.txt"))).rejects.toThrow("ENOENT");
+    expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("version one\n");
+    expect(await readFile(join(project, "later.txt"), "utf8")).toBe("old tail\n");
+    await expectUnchanged();
+    await git(project, "config", "filter.fixture.smudge", "cat");
+    await expect(runPatchworksUpdate({ workspace: project })).resolves.toMatchObject({
+      status: "updated",
+      nextCommit: next,
+      stagedFiles: [],
+    });
+    expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("new version\n");
+    expect(await readFile(join(project, "later.txt"), "utf8")).toBe("new tail\n");
+  });
+
+  it("preserves edits made beside a failed filtered write", async () => {
+    const { project, template } = repos;
+    await writeFile(join(project, ".git", "info", "attributes"), "hello.txt filter=fixture\n");
+    await git(project, "config", "filter.fixture.clean", "cat");
+    await git(project, "config", "filter.fixture.smudge", "false");
+    await git(project, "config", "filter.fixture.required", "true");
+    await writeFile(join(template, "a.txt"), "created\n");
+    await writeFile(join(template, "b.txt"), "created\n");
+    await writeFile(join(template, "hello.txt"), "updated\n");
+    await commitAll(template, "filtered patch");
+    const realGit = createGitRunner(project);
+    await expect(
+      runPatchworksUpdate({
+        workspace: project,
+        gitRunner: async (args, options) => {
+          const result = await realGit(args, options);
+          if (args[0] === "apply" && args[1] === "--index") {
+            await writeFile(join(project, "a.txt"), "edited\n");
+            await writeFile(join(project, "hello.txt"), "personal\n");
+          }
+          return result;
+        },
+      }),
+    ).rejects.toThrow(/Preserved an unexpected working tree change/);
+    expect(await readFile(join(project, "a.txt"), "utf8")).toBe("edited\n");
+    expect(await readFile(join(project, "hello.txt"), "utf8")).toBe("personal\n");
+    await expect(access(join(project, "b.txt"))).rejects.toThrow("ENOENT");
+    expect(await git(project, "diff", "--cached", "--name-only")).toBe("");
+  });
+
   it.each(["hello.txt", ".patchworks.json", "new.txt"])(
     "preserves an edit to %s between the successful check and apply",
     async (file) => {

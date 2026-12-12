@@ -57,14 +57,11 @@ describe("applyPatch", () => {
       ],
       { allowFailure: true },
     );
-    expect(runner).toHaveBeenNthCalledWith(2, [
-      "apply",
-      "--index",
-      "--binary",
-      "--no-ignore-whitespace",
-      "--whitespace=nowarn",
-      patchFile,
-    ]);
+    expect(runner).toHaveBeenNthCalledWith(
+      2,
+      ["apply", "--index", "--binary", "--no-ignore-whitespace", "--whitespace=nowarn", patchFile],
+      { allowFailure: true },
+    );
   });
 
   it("recognizes a diff that downstream already applied", async () => {

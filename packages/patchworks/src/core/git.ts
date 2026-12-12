@@ -11,6 +11,7 @@ export type CommandResult = {
 
 type RunOptions = {
   allowFailure?: boolean;
+  indexFile?: string;
   input?: string;
   maxOutputBytes?: number;
   output?: "buffer" | "paths";
@@ -138,7 +139,13 @@ export function createGitRunner(workspace: string): GitRunner {
     const { stdout, stderr, code, signal } = await spawnGit(args, {
       cwd: workspace,
       // GIT_DIFF_OPTS takes precedence over even an explicit --unified.
-      env: { ...process.env, GIT_DIFF_OPTS: undefined, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+      env: {
+        ...process.env,
+        ...(options.indexFile ? { GIT_INDEX_FILE: options.indexFile } : {}),
+        GIT_DIFF_OPTS: undefined,
+        GIT_TERMINAL_PROMPT: "0",
+        LC_ALL: "C",
+      },
       stdin: { input: options.input },
       maxOutputBytes: options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
     });

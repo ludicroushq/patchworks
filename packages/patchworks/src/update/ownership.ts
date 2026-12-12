@@ -1,5 +1,7 @@
-import { lstat } from "node:fs/promises";
-import { isErrnoException } from "../core/filesystem.js";
+import { constants } from "node:fs";
+import { copyFile, lstat } from "node:fs/promises";
+import path from "node:path";
+import { isErrnoException, pathState } from "../core/filesystem.js";
 import { DIFF_ARGS } from "../core/git.js";
 import type { GitRunner } from "../core/git.js";
 import { assertSafeAncestors, resolveSafePath } from "./patch.js";
@@ -82,7 +84,7 @@ function createPatchOwnership(
     for (const file of batch) index.delete(file);
   }
 
-  async function recordApply(mode: "index" | "reject") {
+  async function recordApply(mode: "index" | "reject" | "partial") {
     // Record files immediately after Git writes them, before any fallible
     // unstaging, ignore checks, or artifact creation.
     for (const file of paths) {
@@ -93,6 +95,68 @@ function createPatchOwnership(
     }
     // Worktree-only reject application does not write to the clean index.
     if (mode === "index" && paths.size) await recordIndex(paths);
+  }
+
+  // Git can truncate a file before its required smudge filter fails. Restoring
+  // from HEAD would invoke that same filter, so retain its exact checkout bytes.
+  async function saveFilteredFiles(directory: string) {
+    const originals = new Map<string, string>();
+    if (!prepared.length) return originals;
+    const { stdout } = await gitRunner(["check-attr", "-z", "--stdin", "filter"], {
+      input: prepared.map((item) => item.path).join("\0") + "\0",
+      output: "paths",
+    });
+    const fields = stdout.split("\0");
+    for (let offset = 0; offset < prepared.length; offset += 1) {
+      const item = prepared[offset];
+      const filter = fields[3 * offset + 2];
+      if (!item || fields[3 * offset] !== item.path || fields[3 * offset + 1] !== "filter") {
+        throw new Error("Unable to read Git filter attributes");
+      }
+      if (!item.wasTracked || filter === "unspecified" || filter === "unset") continue;
+      const target = resolveSafePath(workspace, item.path);
+      await assertSafeAncestors(workspace, target);
+      if (!(await pathState(target))?.isFile()) continue;
+      const backup = path.join(directory, `original-${offset}`);
+      await copyFile(target, backup, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      originals.set(item.path, backup);
+    }
+    return originals;
+  }
+
+  // Git removes old paths before writing new ones. A failed filter can leave
+  // complete postimages, its own empty file, and missing files later in the
+  // patch. Reconstruct the intended index privately to recognize those writes.
+  const unexpected = new Set<string>();
+  async function recordPartialApply(
+    directory: string,
+    args: readonly string[],
+    diagnostic: string,
+  ) {
+    await recordApply("partial");
+    const indexFile = path.join(directory, "expected-index");
+    await gitRunner(["read-tree", "HEAD"], { indexFile });
+    await gitRunner(["apply", "--cached", ...args], { indexFile });
+    const options = { indexFile, output: "paths" } as const;
+    const changed = await gitRunner([...DIFF_ARGS, "--no-renames", "--name-only", "-z"], options);
+    const removed = await gitRunner(
+      [...DIFF_ARGS, "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z"],
+      options,
+    );
+    // A worktree diff against the private index cannot see untracked files
+    // that arose at deleted paths. Do not claim those either.
+    const candidates = new Set([...changed.stdout.split("\0"), ...removed.stdout.split("\0")]);
+    for (const file of files.keys()) {
+      if (!candidates.has(file)) continue;
+      const target = resolveSafePath(workspace, file);
+      await assertSafeAncestors(workspace, target);
+      const state = await pathState(target);
+      if (!state) continue;
+      if (state.isFile() && !state.size && diagnostic.includes(`fatal: ${file}: smudge filter `)) {
+        continue;
+      }
+      unexpected.add(file);
+    }
   }
 
   async function inspect(failures: string[]) {
@@ -110,6 +174,10 @@ function createPatchOwnership(
       }
     }
     const preserved = new Set(changedIndex);
+    for (const file of unexpected) {
+      preserved.add(file);
+      failures.push(`Preserved an unexpected working tree change at ${file}`);
+    }
     for (const [file, identity] of files) {
       const target = resolveSafePath(workspace, file);
       try {
@@ -136,7 +204,16 @@ function createPatchOwnership(
     return { preserved, changedIndex, indexOnly };
   }
 
-  return { recordApply, recordFile, forgetFile, recordIndex, recordReset, inspect };
+  return {
+    saveFilteredFiles,
+    recordPartialApply,
+    recordApply,
+    recordFile,
+    forgetFile,
+    recordIndex,
+    recordReset,
+    inspect,
+  };
 }
 
 export type PatchOwnership = ReturnType<typeof createPatchOwnership>;

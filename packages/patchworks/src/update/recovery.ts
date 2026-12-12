@@ -1,5 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, open, readFile, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  copyFile,
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  rm,
+  rmdir,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -20,6 +32,51 @@ import type { UpdatePatch } from "./plan.js";
 
 const LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 
+function lockBusy(lockPath: string, cause?: unknown): Error {
+  return new Error(
+    `Another Patchworks update appears to be running (${lockPath}). If it is not, remove this lock file and retry.`,
+    { cause },
+  );
+}
+
+async function reclaimStaleLock(lockPath: string): Promise<void> {
+  // Register first so two stale readers cannot both pass the check. Each
+  // removes only its own directory. Ignore abandoned claims after 24 hours.
+  const prefix = path.basename(lockPath) + ".recover-";
+  const directory = path.dirname(lockPath);
+  const claim = await mkdtemp(path.join(directory, prefix));
+  try {
+    for (const name of await readdir(directory)) {
+      if (!name.startsWith(prefix) || name === path.basename(claim)) continue;
+      const other = await pathState(path.join(directory, name));
+      if (other && Date.now() - Number(other.mtimeMs) <= LOCK_MAX_AGE_MS) {
+        throw new Error(`Another Patchworks update is recovering the lock (${name}). Retry later.`);
+      }
+    }
+    // A contender may have finished recovery since the initial stat.
+    const current = await pathState(lockPath);
+    if (!current) return;
+    if (Date.now() - Number(current.mtimeMs) <= LOCK_MAX_AGE_MS) throw lockBusy(lockPath);
+    await unlink(lockPath);
+  } finally {
+    await rmdir(claim);
+  }
+}
+
+async function openRunLock(lockPath: string) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await open(lockPath, "wx", 0o600);
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "EEXIST") throw error;
+      if (attempt > 0 || Date.now() - (await stat(lockPath)).mtimeMs <= LOCK_MAX_AGE_MS) {
+        throw lockBusy(lockPath, error);
+      }
+      await reclaimStaleLock(lockPath);
+    }
+  }
+}
+
 async function acquireRunLock(
   workspace: string,
   gitRunner: GitRunner,
@@ -31,47 +88,38 @@ async function acquireRunLock(
   const lockPath = path.isAbsolute(value) ? value : path.resolve(workspace, value);
   const token = `${process.pid}:${randomUUID()}`;
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const handle = await open(lockPath, "wx", 0o600);
-      await handle.writeFile(
-        `${JSON.stringify({ token, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
-      );
-      await handle.close();
-
-      return async () => {
-        try {
-          const contents = await readFile(lockPath, "utf8");
-          const parsed: unknown = JSON.parse(contents);
-          if (parsed === null) {
-            throw new Error(`Expected a JSON object in the update lock at ${lockPath}, found null`);
-          }
-          if (typeof parsed === "object" && "token" in parsed && parsed.token === token) {
-            await unlink(lockPath);
-          }
-        } catch (error) {
-          if (!isErrnoException(error) || error.code !== "ENOENT") {
-            throw error;
-          }
-        }
-      };
-    } catch (error) {
-      if (!isErrnoException(error) || error.code !== "EEXIST") {
-        throw error;
-      }
-
-      const lockStat = await stat(lockPath);
-      if (Date.now() - lockStat.mtimeMs <= LOCK_MAX_AGE_MS || attempt > 0) {
-        throw new Error(
-          `Another Patchworks update appears to be running (${lockPath}). If it is not, remove this lock file and retry.`,
-          { cause: error },
-        );
-      }
-      await unlink(lockPath);
-    }
+  const handle = await openRunLock(lockPath);
+  try {
+    await handle.writeFile(
+      `${JSON.stringify({ token, pid: process.pid, startedAt: new Date().toISOString() })}\n`,
+    );
+  } catch (error) {
+    // A partial write has no usable token. Check the open file's identity
+    // before removing it so a replacement lock survives.
+    const file = await handle.stat();
+    const current = await pathState(lockPath);
+    if (current?.dev === file.dev && current.ino === file.ino) await unlink(lockPath);
+    throw error;
+  } finally {
+    await handle.close();
   }
 
-  throw new Error("Unable to acquire the Patchworks update lock");
+  return async () => {
+    try {
+      const contents = await readFile(lockPath, "utf8");
+      const parsed: unknown = JSON.parse(contents);
+      if (parsed === null) {
+        throw new Error(`Expected a JSON object in the update lock at ${lockPath}, found null`);
+      }
+      if (typeof parsed === "object" && "token" in parsed && parsed.token === token) {
+        await unlink(lockPath);
+      }
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  };
 }
 
 export async function beginUpdateTransaction(workspace: string, gitRunner: GitRunner) {
@@ -222,7 +270,7 @@ async function rollbackPatch(
       removeGeneratedPath(workspace, relativePath, prepared.isGitlink ? "either" : "file"),
     );
   }
-  if (addedPaths.length) {
+  if (addedPaths.length && recovery.mode !== "partial") {
     await attemptCleanup(failures, "Remove generated index entries", () =>
       gitRunner(["update-index", "--force-remove", "-z", "--stdin"], {
         input: `${addedPaths.join("\0")}\0`,
@@ -258,7 +306,14 @@ async function rollbackPatch(
         if (!prepared.isGitlink && (await pathState(target))?.isDirectory()) {
           throw new Error("a directory now occupies the patched path");
         }
-        trackedPaths.push(relativePath);
+        const original = recovery.filteredOriginals?.get(relativePath);
+        if (original) {
+          const state = await pathState(target);
+          if (state) await unlink(target);
+          await copyFile(original, target, constants.COPYFILE_EXCL);
+        } else {
+          trackedPaths.push(relativePath);
+        }
       });
     }
   }
@@ -275,7 +330,7 @@ async function rollbackPatch(
         "--literal-pathspecs",
         "restore",
         "--source=HEAD",
-        "--staged",
+        ...(recovery.mode === "partial" ? [] : ["--staged"]),
         "--worktree",
         "--no-recurse-submodules",
         "--",

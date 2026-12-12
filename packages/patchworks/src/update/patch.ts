@@ -14,7 +14,8 @@ export type PreparedPatchPath = {
 };
 
 export type PatchRecovery = {
-  mode?: "index" | "reject";
+  mode?: "index" | "reject" | "partial";
+  filteredOriginals?: Map<string, string>;
   artifactFiles: string[];
   artifactDirectories: string[];
   pendingRejects: Set<string>;
@@ -350,8 +351,21 @@ export async function applyPatch(
   });
 
   if (check.code === 0) {
-    // A failed atomic apply does not own paths that changed since --check.
-    await gitRunner(["apply", "--index", ...commonArguments]);
+    const directory = path.dirname(patchFile);
+    const originals = await recovery.ownership.saveFilteredFiles(directory);
+    const result = await gitRunner(["apply", "--index", ...commonArguments], {
+      allowFailure: true,
+    });
+    if (result.code !== 0) {
+      // A mismatch since --check belongs to the editor, not Patchworks.
+      // A fatal smudge failure, however, occurs while Git is writing files.
+      if (result.code === 128 && result.stderr.includes(": smudge filter ")) {
+        await recovery.ownership.recordPartialApply(directory, commonArguments, result.stderr);
+        recovery.filteredOriginals = originals;
+        recovery.mode = "partial";
+      }
+      throw new Error(`Git could not apply the template patch. ${result.stderr.trim()}`);
+    }
     recovery.mode = "index";
     await recovery.ownership.recordApply("index");
     await unstageForReview(workspace, preparedPaths, gitRunner, recovery);
